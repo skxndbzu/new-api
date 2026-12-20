@@ -21,7 +21,12 @@ import { describe, expect, test } from 'vitest'
 import type { QuotaDataItem } from '@/features/dashboard/types'
 import type { TimeGranularity } from '@/lib/time'
 
-import { processChartData, processUserChartData } from '../charts'
+import {
+  processCacheRateChartData,
+  processChartData,
+  processUserChartData,
+} from '../charts'
+import { calculateDashboardStats } from '../stats'
 
 const cases: Array<{
   granularity: TimeGranularity
@@ -153,4 +158,67 @@ describe.each(cases)('dashboard $granularity chart chronology', (scenario) => {
       ).toEqual([0, 0, 0, 0, 0, 0, 8])
     }
   })
+})
+
+test('cache trends divide summed cache tokens by summed input rather than averaging percentages', () => {
+  const rows = [
+    {
+      series: 'gpt',
+      created_at: 1767225600,
+      count: 1,
+      prompt_tokens: 100,
+      cache_read_tokens: 90,
+      cache_creation_tokens: 0,
+      cache_hit_count: 1,
+    },
+    {
+      series: 'gpt',
+      created_at: 1767225600,
+      count: 1,
+      prompt_tokens: 900,
+      cache_read_tokens: 450,
+      cache_creation_tokens: 90,
+      cache_hit_count: 1,
+    },
+  ]
+  const read = processCacheRateChartData(rows, {
+    metric: 'read',
+    timeGranularity: 'hour',
+  })
+  expect(read.data[0].values.map((row: { Rate: number }) => row.Rate)).toEqual([
+    54,
+  ])
+  const creation = processCacheRateChartData(rows, {
+    metric: 'creation',
+    timeGranularity: 'hour',
+  })
+  expect(
+    creation.data[0].values.map((row: { Rate: number }) => row.Rate)
+  ).toEqual([9])
+  const hit = processCacheRateChartData(rows, {
+    metric: 'hit',
+    timeGranularity: 'hour',
+  })
+  expect(hit.data[0].values.map((row: { Rate: number }) => row.Rate)).toEqual([
+    100,
+  ])
+})
+
+test('historical requests contribute to usage totals but not cache request counts', () => {
+  const stats = calculateDashboardStats([
+    { created_at: 1, count: 100, token_used: 10000 },
+    {
+      created_at: 2,
+      count: 2,
+      cache_stats_count: 2,
+      prompt_tokens: 1000,
+      cache_read_tokens: 540,
+      cache_creation_tokens: 90,
+      cache_hit_count: 1,
+    },
+  ])
+  expect(stats.totalCount).toBe(102)
+  expect(stats.totalCacheStatsCount).toBe(2)
+  expect(stats.totalCacheHitCount / stats.totalCacheStatsCount).toBe(0.5)
+  expect(stats.totalCacheReadTokens / stats.totalPromptTokens).toBe(0.54)
 })

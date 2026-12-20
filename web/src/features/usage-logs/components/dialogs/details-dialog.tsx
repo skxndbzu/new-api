@@ -63,13 +63,20 @@ import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
+import {
+  formatNumber,
+  formatLogQuota,
+  formatTokens,
+  formatUseTime,
+} from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import { AuditDetailFields } from '../../audit/components/audit-detail-fields'
 import type { UsageLog } from '../../data/schema'
 import {
+  computeCacheRates,
+  formatCacheRate,
   parseLogOther,
   getParamOverrideActionLabel,
   parseAuditLine,
@@ -380,19 +387,40 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   const promptTokens = log.prompt_tokens || 0
   const completionTokens = log.completion_tokens || 0
   const cacheRead = other.cache_tokens || 0
-  const cacheWrite = other.cache_creation_tokens || 0
+  const cacheWrite =
+    other.cache_write_tokens || other.cache_creation_tokens || 0
   const cacheWrite5m = other.cache_creation_tokens_5m || 0
   const cacheWrite1h = other.cache_creation_tokens_1h || 0
-  const hasTokens = promptTokens > 0 || completionTokens > 0
+  const hasTokens =
+    promptTokens > 0 ||
+    completionTokens > 0 ||
+    cacheRead > 0 ||
+    cacheWrite > 0 ||
+    cacheWrite5m > 0 ||
+    cacheWrite1h > 0
 
   if (!hasTokens) return null
 
+  const cacheRates = computeCacheRates(promptTokens, other)
+  const cacheReadRateText = formatCacheRate(cacheRates?.readRate ?? null)
+  const cacheCreationRateText = formatCacheRate(
+    cacheRates?.creationRate ?? null
+  )
+
   const rows: Array<{ label: string; value: string }> = []
 
-  rows.push({ label: t('Input Tokens'), value: promptTokens.toLocaleString() })
+  rows.push({
+    label: t('Input Tokens'),
+    value: formatNumber(cacheRates.inputTokens),
+  })
   rows.push({
     label: t('Output Tokens'),
     value: completionTokens.toLocaleString(),
+  })
+
+  rows.push({
+    label: t('Cache Hit'),
+    value: cacheRead > 0 ? t('Hit') : t('Miss'),
   })
 
   if (cacheRead > 0) {
@@ -400,6 +428,12 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
       label: t('Cache Read'),
       value: cacheRead.toLocaleString(),
     })
+    if (cacheReadRateText) {
+      rows.push({
+        label: t('Cache Read Rate'),
+        value: cacheReadRateText,
+      })
+    }
   }
 
   if (other.image_cache_tokens !== undefined) {
@@ -427,6 +461,16 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
     rows.push({
       label: t('Cache Write (1h)'),
       value: cacheWrite1h.toLocaleString(),
+    })
+  }
+
+  if (
+    cacheCreationRateText &&
+    (cacheWrite > 0 || cacheWrite5m > 0 || cacheWrite1h > 0)
+  ) {
+    rows.push({
+      label: t('Cache Creation Rate'),
+      value: cacheCreationRateText,
     })
   }
 

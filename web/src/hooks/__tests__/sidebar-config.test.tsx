@@ -21,7 +21,6 @@ import { cleanup, renderHook } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { checkIsActive } from '@/components/layout/lib/url-utils'
 import {
   parseSidebarModulesAdmin,
   serializeSidebarModulesAdmin,
@@ -79,11 +78,11 @@ describe('security sidebar visibility', () => {
       { personal: { enabled: true, personal: true, topup: true } },
       { personal: { enabled: true, personal: true } }
     )
-    expect(
-      result.current
-        .find((group) => group.id === 'personal')
-        ?.items.map((item) => item.title)
-    ).toEqual(['Wallet', 'Profile', 'Security & Access'])
+    const personal =
+      result.current.find((group) => group.id === 'personal')?.items ?? []
+    const profileIndex = personal.findIndex((item) => item.title === 'Profile')
+    expect(profileIndex).toBeGreaterThanOrEqual(0)
+    expect(personal[profileIndex + 1]?.title).toBe('Security & Access')
     expect(
       result.current
         .flatMap((group) => group.items)
@@ -120,63 +119,31 @@ describe('security sidebar visibility', () => {
   })
 })
 
-describe('audit log sidebar entry', () => {
-  it('admin settings default Audit Logs to visible and preserve its independent toggle when saved', () => {
-    const config = parseSidebarModulesAdmin(
-      '{"console":{"enabled":true,"log":true}}'
-    )
-    expect(config.console.audit).toBe(true)
-    config.console.audit = false
-    const saved = parseSidebarModulesAdmin(serializeSidebarModulesAdmin(config))
-    const { result } = sidebarFor(saved)
-    const titles = result.current
-      .flatMap((group) => group.items)
-      .map((item) => item.title)
-    expect(titles).not.toContain('Audit Logs')
-    expect(titles).toContain('Usage Logs')
-  })
-
-  it('legacy configurations show a separate Audit Logs link immediately after Usage Logs', () => {
-    const { result } = sidebarFor(
-      { console: { enabled: true, log: true } },
-      { console: { enabled: true, log: true } }
-    )
-    const items =
-      result.current.find((group) => group.id === 'general')?.items ?? []
-    const usageIndex = items.findIndex((item) => item.title === 'Usage Logs')
-    expect(items[usageIndex + 1]).toMatchObject({
-      title: 'Audit Logs',
-      url: '/usage-logs/audit',
-    })
-    const selected = items.filter((item) =>
-      checkIsActive('/usage-logs/audit', item)
-    )
-    expect(selected.map((item) => item.title)).toEqual(['Audit Logs'])
-  })
-
-  it.each([
-    [{ console: { enabled: true, audit: false } }, undefined],
-    [{ console: { enabled: false } }, { console: { audit: true } }],
-    [undefined, { console: { enabled: true, audit: false } }],
-    [undefined, { console: { enabled: false } }],
-  ])(
-    'admin and personal visibility rules can hide Audit Logs (%j, %j)',
-    (admin, user) => {
-      const { result } = sidebarFor(admin, user)
-      expect(
-        result.current
-          .flatMap((group) => group.items)
-          .some((item) => item.title === 'Audit Logs')
-      ).toBe(false)
+describe('moderation log navigation', () => {
+  it.each([undefined, { console: { enabled: true, audit: true, log: true } }])(
+    'does not restore the removed Audit Logs link from legacy settings (%j)',
+    (config) => {
+      const { result } = sidebarFor(config, { console: { audit: true } })
+      const items = result.current.flatMap((group) => group.items)
+      expect(items.some((item) => item.title === 'Audit Logs')).toBe(false)
+      expect(items.some((item) => item.title === 'Usage Logs')).toBe(true)
     }
   )
-
-  it('hiding Usage Logs does not hide the independently configured Audit Logs entry', () => {
-    const { result } = sidebarFor({ console: { enabled: true, log: false } })
-    const titles = result.current
-      .flatMap((group) => group.items)
-      .map((item) => item.title)
-    expect(titles).not.toContain('Usage Logs')
-    expect(titles).toContain('Audit Logs')
+  it('removes the obsolete display toggle while preserving other module settings', () => {
+    const config = parseSidebarModulesAdmin(
+      '{"console":{"enabled":true,"audit":true,"log":false}}'
+    )
+    expect(config.console).not.toHaveProperty('audit')
+    expect(config.console.log).toBe(false)
+    expect(
+      parseSidebarModulesAdmin(serializeSidebarModulesAdmin(config)).console
+    ).not.toHaveProperty('audit')
+  })
+  it('keeps request moderation as the administrator entry for review records', () => {
+    const { result } = renderHook(() => useSidebarData())
+    const items = result.current.navGroups.flatMap((group) => group.items)
+    expect(
+      items.find((item) => item.title === 'Request moderation')
+    ).toMatchObject({ url: '/request-moderation', requiredRole: 10 })
   })
 })

@@ -904,4 +904,11 @@ export const STATIC_I18N_KEYS = [
   'Channel priorities changed. Refresh and try again.',
   'Invalid channel priority move',
   'Channel priority is outside the sortable range',
+  'By model',
+  'By channel',
+  'By group',
+  'By user',
+  'Cache Read Rate',
+  'Cache Creation Rate',
+  'Cache Hit Rate',
 ] as const

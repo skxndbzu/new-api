@@ -94,6 +94,7 @@ type User struct {
 	VerificationCode     string                     `json:"verification_code" gorm:"-:all"`                         // this field is only for Email verification, don't save it to database!
 	AccessToken          *string                    `json:"-" gorm:"type:char(32);column:access_token;uniqueIndex"` // Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。
 	AccessTokenCreatedAt *int64                     `json:"-" gorm:"type:bigint;column:access_token_created_at"`    // Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。
+	WalletStamp          string                     `json:"-" gorm:"size:192"`
 	Quota                int                        `json:"quota" gorm:"type:int;default:0"`
 	UsedQuota            int                        `json:"used_quota" gorm:"type:int;default:0;column:used_quota"` // used quota
 	RequestCount         int                        `json:"request_count" gorm:"type:int;default:0;"`               // request number
@@ -614,6 +615,7 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	// 更新用户额度
 	user.AffQuota -= quota
 	user.Quota += quota
+	user.WalletStamp = walletStamp("affiliate_transfer")
 
 	// 保存用户状态
 	if err := tx.Save(user).Error; err != nil {
@@ -842,6 +844,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 	if err = tx.Model(&current).Omit(
 		"access_token",
+		"wallet_stamp",
 		"quota",
 		"used_quota",
 		"request_count",
@@ -1345,7 +1348,7 @@ func GetUserSetting(id int, fromDB bool) (settingMap dto.UserSetting, err error)
 	return userBase.GetSetting(), nil
 }
 
-func IncreaseUserQuota(id int, quota int, db bool) (err error) {
+func IncreaseUserQuota(id int, quota int, db bool, reference ...string) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
@@ -1353,7 +1356,7 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 		return err
 	}
 	if !db && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
+		addNewRecord(BatchUpdateTypeUserQuota, id, quota, reference...)
 		gopool.Go(func() {
 			if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
 				common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
@@ -1361,7 +1364,7 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 		})
 		return nil
 	}
-	if err := increaseUserQuota(id, quota); err != nil {
+	if err := increaseUserQuota(id, quota, reference...); err != nil {
 		return err
 	}
 	gopool.Go(func() {
@@ -1372,10 +1375,10 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	return nil
 }
 
-func increaseUserQuota(id int, quota int) (err error) {
+func increaseUserQuota(id int, quota int, reference ...string) (err error) {
 	result := DB.Model(&User{}).
 		Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-quota).
-		Update("quota", gorm.Expr("quota + ?", quota))
+		Updates(walletUpdate(gorm.Expr("quota + ?", quota), walletSource("credit", reference)))
 	if result.Error != nil {
 		return result.Error
 	}
@@ -1392,7 +1395,7 @@ func increaseUserQuota(id int, quota int) (err error) {
 	return ErrWalletQuotaLimitExceeded
 }
 
-func DecreaseUserQuota(id int, quota int, db bool) (err error) {
+func DecreaseUserQuota(id int, quota int, db bool, reference ...string) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
@@ -1403,14 +1406,14 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 		}
 	})
 	if !db && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
+		addNewRecord(BatchUpdateTypeUserQuota, id, -quota, reference...)
 		return nil
 	}
-	return decreaseUserQuota(id, quota)
+	return decreaseUserQuota(id, quota, reference...)
 }
 
-func decreaseUserQuota(id int, quota int) (err error) {
-	err = DB.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota - ?", quota)).Error
+func decreaseUserQuota(id int, quota int, reference ...string) (err error) {
+	err = DB.Model(&User{}).Where("id = ?", id).Updates(walletUpdate(gorm.Expr("quota - ?", quota), walletSource("debit", reference))).Error
 	if err != nil {
 		return err
 	}
@@ -1477,21 +1480,35 @@ func updateUserUsedQuotaAndRequestCount(id int, quota int, count int) {
 	//}
 }
 
-func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, requestCount int) {
-	if quota == 0 && usedQuota == 0 && requestCount == 0 {
-		return
-	}
+type WalletBatchReceipt struct {
+	Stamp string `gorm:"size:128;primaryKey"`
+}
 
-	err := DB.Model(&User{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"quota":         gorm.Expr("quota + ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", usedQuota),
-			"request_count": gorm.Expr("request_count + ?", requestCount),
-		},
-	).Error
-	if err != nil {
-		common.SysLog(common.LogText("failed to batch update user quota, used quota and request count: %s", err.Error()))
+func (b userWalletBatch) apply(db *gorm.DB) error {
+	if b.quota == 0 && b.usedQuota == 0 && b.requestCount == 0 && len(b.members) == 0 {
+		return nil
 	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var receipt WalletBatchReceipt
+		found := tx.Where("stamp = ?", b.stamp).Limit(1).Find(&receipt)
+		if found.Error != nil || found.RowsAffected != 0 {
+			return found.Error
+		}
+		receipt.Stamp = b.stamp
+		if err := tx.Create(&receipt).Error; err != nil {
+			return err
+		}
+		if len(b.members) > 0 {
+			for i := range b.members {
+				b.members[i].ID = 0
+				b.members[i].Batch = b.stamp
+			}
+			if err := tx.CreateInBatches(&b.members, 100).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Model(&User{}).Where("id = ?", b.userID).Updates(map[string]any{"wallet_stamp": b.stamp, "quota": gorm.Expr("quota + ?", b.quota), "used_quota": gorm.Expr("used_quota + ?", b.usedQuota), "request_count": gorm.Expr("request_count + ?", b.requestCount)}).Error
+	})
 }
 
 // GetUsernameById gets username from Redis first, falls back to DB if needed

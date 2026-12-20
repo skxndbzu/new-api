@@ -794,7 +794,7 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		}
 		if requiredQuota > 0 {
 			if err := tx.Model(&User{}).Where("id = ?", userId).
-				Update("quota", gorm.Expr("quota - ?", requiredQuota)).Error; err != nil {
+				Updates(walletUpdate(gorm.Expr("quota - ?", requiredQuota), "plan_purchase")).Error; err != nil {
 				return err
 			}
 		}

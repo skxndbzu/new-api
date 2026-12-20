@@ -101,7 +101,7 @@ func userCheckinWithTransaction(checkin *Checkin, userId int, quotaAwarded int) 
 
 		// 步骤2: 在事务中增加用户额度
 		if err := tx.Model(&User{}).Where("id = ?", userId).
-			Update("quota", gorm.Expr("quota + ?", quotaAwarded)).Error; err != nil {
+			Updates(walletUpdate(gorm.Expr("quota + ?", quotaAwarded), "checkin/"+checkin.CheckinDate)).Error; err != nil {
 			return common.NewMessage("Check-in failed: quota update error")
 		}
 

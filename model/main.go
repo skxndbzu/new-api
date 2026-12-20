@@ -341,6 +341,7 @@ func migrateDB() error {
 
 	err := DB.AutoMigrate(
 		&Channel{},
+		&ChannelGuardReceipt{},
 		&Token{},
 		&User{},
 		&UserSession{},
@@ -354,6 +355,13 @@ func migrateDB() error {
 		&Log{},
 		&Midjourney{},
 		&TopUp{},
+		&WalletMovement{},
+		&WalletBatchMember{},
+		&WalletBatchReceipt{},
+		&ReconciliationAlert{},
+		&ReconciliationStatement{},
+		&ReconciliationSource{},
+		&ReconciliationSnapshot{},
 		&QuotaData{},
 		&TokenRankingDay{},
 		&TokenRankingReward{},
@@ -400,7 +408,7 @@ func migrateDB() error {
 			return err
 		}
 	}
-	return nil
+	return installWalletMovementCapture(DB)
 }
 
 func migrateLOGDB() error {

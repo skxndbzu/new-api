@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -16,6 +17,22 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
+
+// Match explicit policy signals, never a bare 403 (which may be credentials).
+func upstreamModerationBlocked(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	code := string(err.GetErrorCode())
+	if slices.Contains([]string{"prompt_blocked", "content_policy_violation", "content_filter", "safety_violation"}, code) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "blocked by cyber-security policy") ||
+		strings.Contains(message, "被网络安全策略屏蔽") ||
+		strings.Contains(message, "blocked by safety") ||
+		strings.Contains(message, "content_policy_violation")
+}
 
 func newModerationCapture(c *gin.Context) *moderation.Capture {
 	engine := moderation.Active()

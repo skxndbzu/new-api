@@ -17,36 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
-import { afterAll as after, describe, test } from 'vitest'
 
-import { Window } from 'happy-dom'
 import type React from 'react'
+import { describe, test } from 'vitest'
 
 import type { TokenPeakRankingEntry } from '../../types'
 
-const domWindow = new Window()
-const domGlobals = [
-  'window',
-  'document',
-  'navigator',
-  'HTMLElement',
-  'SVGElement',
-  'Node',
-  'Element',
-  'Event',
-  'CustomEvent',
-  'MutationObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'getComputedStyle',
-] as const
-
-for (const key of domGlobals) {
-  Object.defineProperty(globalThis, key, {
-    configurable: true,
-    value: domWindow[key],
-  })
-}
+const domWindow = window
 
 Object.defineProperty(domWindow, 'matchMedia', {
   configurable: true,
@@ -104,10 +81,6 @@ async function renderElement(element: React.ReactNode) {
 }
 
 describe('token peak leaderboard', () => {
-  after(() => {
-    domWindow.close()
-  })
-
   test('renders every ranking in one list and identifies the current user', async () => {
     const rendered = await renderElement(
       <LeaderboardSection rankings={rankings} currentPosition={4} />

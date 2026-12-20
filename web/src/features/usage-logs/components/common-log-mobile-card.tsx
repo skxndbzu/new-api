@@ -29,10 +29,20 @@ import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import dayjs from '@/lib/dayjs'
-import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
+import {
+  formatNumber,
+  formatLogQuota,
+  formatTimestampToDate,
+} from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
-import { formatModelName, logTokenName, parseLogOther } from '../lib/format'
+import {
+  computeCacheRates,
+  formatCacheRate,
+  formatModelName,
+  logTokenName,
+  parseLogOther,
+} from '../lib/format'
 import {
   getLogTypeConfig,
   isDisplayableLogType,
@@ -76,6 +86,11 @@ export function CommonLogMobileCard<TData>(props: {
     other?.user_group_ratio != null && other.user_group_ratio !== -1
       ? other.user_group_ratio
       : other?.group_ratio
+  const cacheRates = computeCacheRates(log.prompt_tokens || 0, other)
+  const cacheReadRateText = formatCacheRate(cacheRates?.readRate ?? null)
+  const cacheCreationRateText = formatCacheRate(
+    cacheRates?.creationRate ?? null
+  )
   const fields: Record<FieldName, LogField> = {
     model: {
       label: t('Model'),
@@ -129,6 +144,7 @@ export function CommonLogMobileCard<TData>(props: {
   const channelCell = props.cells.get('channel')
   const cacheRead = other?.cache_tokens || 0
   const cacheWrite =
+    other?.cache_write_tokens ||
     (other?.cache_creation_tokens_5m || 0) +
       (other?.cache_creation_tokens_1h || 0) ||
     other?.cache_creation_tokens ||
@@ -293,7 +309,7 @@ export function CommonLogMobileCard<TData>(props: {
           <span>
             {t('Input')}{' '}
             <span className='text-foreground tabular-nums'>
-              {log.prompt_tokens.toLocaleString()}
+              {formatNumber(cacheRates.inputTokens)}
             </span>
           </span>
           <span>
@@ -305,11 +321,13 @@ export function CommonLogMobileCard<TData>(props: {
           {cacheRead > 0 && (
             <span>
               {t('Cache')} ↓ {cacheRead.toLocaleString()}
+              {cacheReadRateText ? ` (${cacheReadRateText})` : ''}
             </span>
           )}
           {cacheWrite > 0 && (
             <span>
               {t('Cache')} ↑ {cacheWrite.toLocaleString()}
+              {cacheCreationRateText ? ` (${cacheCreationRateText})` : ''}
             </span>
           )}
         </div>

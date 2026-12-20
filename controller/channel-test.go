@@ -37,9 +37,10 @@ import (
 )
 
 type testResult struct {
-	context     *gin.Context
-	localErr    error
-	newAPIError *types.NewAPIError
+	responseBody []byte
+	context      *gin.Context
+	localErr     error
+	newAPIError  *types.NewAPIError
 }
 
 func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) string {
@@ -71,6 +72,10 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 }
 
 func testChannel(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool) testResult {
+	return testChannelWithPrompt(ctx, channel, testUserID, testModel, endpointType, isStream, "")
+}
+
+func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool, prompt string) testResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -229,6 +234,21 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 
 	request := buildTestRequest(testModel, endpointType, channel, isStream)
+	if prompt != "" {
+		switch req := request.(type) {
+		case *dto.GeneralOpenAIRequest:
+			req.Messages = []dto.Message{{Role: "user", Content: prompt}}
+			req.MaxTokens = lo.ToPtr(uint(4096))
+		case *dto.OpenAIResponsesRequest:
+			input, err := common.Marshal([]map[string]string{{"role": "user", "content": prompt}})
+			if err != nil {
+				return testResult{localErr: err}
+			}
+			req.Input = input
+		default:
+			return testResult{localErr: errors.New("PoolGuard requires a text chat or responses endpoint")}
+		}
+	}
 
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, request, nil)
 
@@ -481,7 +501,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 	result := w.Result()
-	respBody, err := readTestResponseBody(result.Body, isStream)
+	respBody, err := readTestResponseBody(result.Body, isStream && prompt == "")
 	if err != nil {
 		return testResult{
 			context:     c,
@@ -518,9 +538,10 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	})
 	common.SysLog(common.LogText("testing channel #%d, response: \n%s", channel.Id, string(respBody)))
 	return testResult{
-		context:     c,
-		localErr:    nil,
-		newAPIError: nil,
+		responseBody: respBody,
+		context:      c,
+		localErr:     nil,
+		newAPIError:  nil,
 	}
 }
 

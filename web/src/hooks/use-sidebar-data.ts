@@ -19,7 +19,6 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   Activity,
   Box,
-  ClipboardList,
   CreditCard,
   FileText,
   FlaskConical,
@@ -101,11 +100,6 @@ export function useSidebarData(): SidebarData {
             icon: FileText,
           },
           {
-            title: t('Audit Logs'),
-            url: '/usage-logs/audit',
-            icon: ClipboardList,
-          },
-          {
             title: t('Task Logs'),
             url: '/usage-logs/task',
             activeUrls: ['/usage-logs/drawing'],
@@ -148,6 +142,12 @@ export function useSidebarData(): SidebarData {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,
+          },
+          {
+            title: t('Daily reconciliation'),
+            url: '/reconciliation',
+            icon: ShieldCheck,
+            requiredRole: ROLE.SUPER_ADMIN,
           },
           {
             title: t('Request moderation'),

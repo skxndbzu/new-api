@@ -150,7 +150,7 @@ func SettleTokenRankingDay(day TokenRankingDay, entries []TokenRankingSettlement
 				}
 			}
 			record.AwardedQuota = int(newQuota) - user.Quota
-			if err := tx.Model(&User{}).Where("id = ?", entry.UserID).Update("quota", int(newQuota)).Error; err != nil {
+			if err := tx.Model(&User{}).Where("id = ?", entry.UserID).Updates(walletUpdate(int(newQuota), "ranking/"+day.RankingDate)).Error; err != nil {
 				return err
 			}
 			if err := tx.Create(&record).Error; err != nil {

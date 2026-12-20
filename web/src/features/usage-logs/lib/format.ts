@@ -341,6 +341,55 @@ export function hasAnyCacheTokens(
   )
 }
 
+export interface CacheRates {
+  inputTokens: number
+  /** cache read tokens / total input tokens, clamped to [0, 1]; null when input is unavailable */
+  readRate: number | null
+  /** cache creation (write) tokens / total input tokens, clamped to [0, 1]; null when input is unavailable */
+  creationRate: number | null
+}
+
+/**
+ * Compute cache read/creation rates for a single log entry.
+ *
+ * Match model.cacheUsageForLog: prefer an explicit input total, otherwise
+ * Claude logs store uncached input while OpenAI logs already include cache.
+ * Keep historical billing quantities unchanged and normalize only the displayed input and ratio.
+ */
+export function computeCacheRates(
+  promptTokens: number,
+  other: LogOtherData | null | undefined
+): CacheRates {
+  const cacheRead = other?.cache_tokens || 0
+  const cacheWrite5m = other?.cache_creation_tokens_5m || 0
+  const cacheWrite1h = other?.cache_creation_tokens_1h || 0
+  const splitCacheWrite =
+    cacheWrite5m > 0 || cacheWrite1h > 0
+      ? cacheWrite5m + cacheWrite1h
+      : other?.cache_creation_tokens || 0
+  const cacheWrite = other?.cache_write_tokens || splitCacheWrite
+  let inputTokens = promptTokens
+  if (other?.input_tokens_total && other.input_tokens_total > 0) {
+    inputTokens = other.input_tokens_total
+  } else if (other?.usage_semantic === 'anthropic' || other?.claude === true) {
+    inputTokens += cacheRead + cacheWrite
+  }
+  if (!Number.isFinite(inputTokens) || inputTokens <= 0) {
+    return { inputTokens: 0, readRate: null, creationRate: null }
+  }
+  return {
+    inputTokens,
+    readRate: Math.max(0, Math.min(cacheRead / inputTokens, 1)),
+    creationRate: Math.max(0, Math.min(cacheWrite / inputTokens, 1)),
+  }
+}
+
+/** Format a rate from computeCacheRates as a compact percentage string. */
+export function formatCacheRate(rate: number | null): string | null {
+  if (rate == null || !Number.isFinite(rate)) return null
+  return `${(rate * 100).toFixed(1)}%`
+}
+
 export function getTieredBillingSummary(
   other: LogOtherData | null
 ): TieredBillingSummary | null {

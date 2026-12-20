@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,36 +26,47 @@ type runtimeState struct {
 	refreshed    time.Time
 }
 type Engine struct {
-	Store          *Store
-	Call           Caller
-	ValidateTarget TargetValidator
-	state          atomic.Pointer[runtimeState]
-	queue          chan event
-	mu             sync.Mutex
-	bytes          int64
-	tasks          int
-	stopping       bool
-	stats          sync.Map
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wg             sync.WaitGroup
-	ingress        sync.WaitGroup
-	refreshMu      sync.Mutex
+	Store            *Store
+	Call             Caller
+	ValidateTarget   TargetValidator
+	HandleAction     ActionHandler
+	state            atomic.Pointer[runtimeState]
+	queue            chan event
+	mu               sync.Mutex
+	bytes            int64
+	reviewBytes      int64
+	tasks            int
+	stopping         bool
+	stats            sync.Map
+	reviewTargets    sync.Map // Target -> reviewTargetCooldown
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	ingress          sync.WaitGroup
+	refreshMu        sync.Mutex
+	processing       context.Context
+	cancelProcessing context.CancelFunc
+	memoryPaused     atomic.Bool
+	memoryWaiting    atomic.Bool
+	memoryHeadroom   atomic.Int64
+	memoryLowSince   time.Time
+	readMemory       func() (uint64, uint64, error)
 }
 type Metadata struct {
-	RequestID string
-	StartedAt int64
-	UserID    int
-	TokenID   int
-	Group     string
-	Model     string
-	Path      string
-	ChannelID int
-	Attempt   int
+	UpstreamBlocked bool
+	RequestID       string
+	StartedAt       int64
+	UserID          int
+	TokenID         int
+	Group           string
+	Model           string
+	Path            string
+	ChannelID       int
+	Attempt         int
 }
 type snapshot struct {
 	bytes  []byte
-	refs   atomic.Int64
+	refs   int
 	engine *Engine
 }
 type Capture struct {
@@ -71,23 +84,52 @@ type event struct {
 
 var active atomic.Pointer[Engine]
 
+type reviewTargetCooldown struct {
+	until time.Time
+	err   error
+}
+
+// Share a short circuit breaker across workers so an unavailable provider is
+// not probed once for every queued request. Healthy targets remain independent.
+func (e *Engine) callReview(ctx context.Context, target Target, system, input string) (CallResult, error) {
+	if value, ok := e.reviewTargets.Load(target); ok {
+		cooldown := value.(reviewTargetCooldown)
+		if time.Now().Before(cooldown.until) {
+			return CallResult{UsageKnown: true, Model: target.Model}, cooldown.err
+		}
+	}
+	result, err := e.Call(ctx, target, system, input)
+	if ReviewUnavailable(err) {
+		e.reviewTargets.Store(target, reviewTargetCooldown{until: time.Now().Add(5 * time.Minute), err: err})
+	} else {
+		e.reviewTargets.Delete(target)
+	}
+	return result, err
+}
+
 func Active() *Engine     { return active.Load() }
 func SetActive(e *Engine) { active.Store(e) }
 
 func NewEngine(store *Store, call Caller, validate TargetValidator) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Engine{Store: store, Call: call, ValidateTarget: validate, queue: make(chan event, 4096), ctx: ctx, cancel: cancel}
+	processing, cancelProcessing := context.WithCancel(ctx)
+	e := &Engine{Store: store, Call: call, ValidateTarget: validate, queue: make(chan event, 4096), ctx: ctx, cancel: cancel, processing: processing, cancelProcessing: cancelProcessing, readMemory: common.ReadMemoryUsage}
+	e.memoryHeadroom.Store(math.MaxInt64)
+	return e
 }
 func (e *Engine) Start() error {
 	if err := e.Refresh(e.ctx); err != nil {
 		return err
 	}
+	e.sampleMemory()
+	e.wg.Go(e.monitorMemory)
 	e.ingress.Go(e.consume)
 	// Fixed upper bound; live configuration gates how many workers may claim.
 	for i := range 16 {
 		e.wg.Go(func() { e.work(i) })
 	}
 	e.wg.Go(e.maintain)
+	e.wg.Go(e.dispatchActions)
 	return nil
 }
 func (e *Engine) Stop(ctx context.Context) {
@@ -213,15 +255,12 @@ func (e *Engine) ExcludedChannels(userID, tokenID int) []int {
 }
 func (e *Engine) NewCapture() *Capture { return &Capture{engine: e} }
 func (s *snapshot) release() {
-	if s.refs.Add(-1) == 0 {
-		s.engine.mu.Lock()
-		s.engine.bytes -= int64(len(s.bytes))
-		s.engine.mu.Unlock()
-	}
+	s.engine.mu.Lock()
+	defer s.engine.mu.Unlock()
+	s.engine.releaseSnapshot(s)
 }
 func (c *Capture) Close() {
 	if c != nil && c.snapshot != nil {
-		c.snapshot.release()
 		c.snapshot = nil
 	}
 }
@@ -237,6 +276,10 @@ func (c *Capture) Observe(meta Metadata, storage common.BodyStorage) bool {
 		meta.StartedAt = unixNow()
 	}
 	e := c.engine
+	if e.memoryPaused.Load() {
+		e.Count("dropped_memory_pressure", 1)
+		return false
+	}
 	state := e.state.Load()
 	if state == nil || !state.config.Enabled || time.Since(state.refreshed) >= CacheLifetime {
 		return false
@@ -247,6 +290,9 @@ func (c *Capture) Observe(meta Metadata, storage common.BodyStorage) bool {
 	}
 	e.Count("monitored", 1)
 	key := strconv.FormatInt(p.ID, 10) + ":" + strconv.FormatInt(p.Version, 10)
+	if meta.UpstreamBlocked {
+		key += ":upstream_blocked"
+	}
 	if c.seen[key] {
 		e.enqueueAttempt(Attempt{RequestID: meta.RequestID, Number: meta.Attempt, ChannelID: meta.ChannelID, SelectedAt: unixNow(), Outcome: "selected"})
 		return true
@@ -261,8 +307,17 @@ func (c *Capture) Observe(meta Metadata, storage common.BodyStorage) bool {
 		return false
 	}
 	addedBytes := size
-	if c.snapshot != nil {
+	if c.snapshot != nil && c.snapshot.bytes != nil {
 		addedBytes = 0
+	} else {
+		c.snapshot = nil
+	}
+	// Allow for JSON parsing, normalized text, encryption and transport copies.
+	// Sampling and OS reads stay off the business request's admission path.
+	if e.memoryPaused.Load() || e.bytes+e.reviewBytes+addedBytes > e.memoryHeadroom.Load()/8 {
+		e.mu.Unlock()
+		e.Count("dropped_memory_pressure", 1)
+		return false
 	}
 	if e.stopping || e.tasks >= state.config.QueueTasks || e.bytes+addedBytes > state.config.QueueBytes {
 		e.mu.Unlock()
@@ -271,6 +326,9 @@ func (c *Capture) Observe(meta Metadata, storage common.BodyStorage) bool {
 	}
 	e.tasks++
 	e.bytes += addedBytes
+	if c.snapshot != nil {
+		c.snapshot.refs++
+	}
 	e.mu.Unlock()
 	if c.snapshot == nil {
 		reader, err := storage.NewReader()
@@ -288,10 +346,16 @@ func (c *Capture) Observe(meta Metadata, storage common.BodyStorage) bool {
 			e.Count("dropped_snapshot", 1)
 			return false
 		}
-		c.snapshot = &snapshot{bytes: data, engine: e}
-		c.snapshot.refs.Store(1)
+		c.snapshot = &snapshot{bytes: data, engine: e, refs: 1}
 	}
-	c.snapshot.refs.Add(1)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.memoryPaused.Load() || e.stopping {
+		e.releaseSnapshot(c.snapshot)
+		e.tasks--
+		e.Count("dropped_memory_pressure", 1)
+		return false
+	}
 	select {
 	case e.queue <- event{meta: meta, snapshot: c.snapshot, policy: p, config: state.config}:
 		if c.seen == nil {
@@ -300,10 +364,8 @@ func (c *Capture) Observe(meta Metadata, storage common.BodyStorage) bool {
 		c.seen[key] = true
 		return true
 	default:
-		c.snapshot.release()
-		e.mu.Lock()
+		e.releaseSnapshot(c.snapshot)
 		e.tasks--
-		e.mu.Unlock()
 		e.Count("dropped_queue_full", 1)
 		return false
 	}
@@ -313,19 +375,17 @@ func (e *Engine) enqueueAttempt(a Attempt) {
 		e.Count("dropped_attempt", 1)
 		return
 	}
-	if e.stopping || e.tasks >= e.Config().QueueTasks {
+	if e.stopping || e.memoryPaused.Load() || e.tasks >= e.Config().QueueTasks {
 		e.mu.Unlock()
 		e.Count("dropped_attempt", 1)
 		return
 	}
 	e.tasks++
-	e.mu.Unlock()
+	defer e.mu.Unlock()
 	select {
 	case e.queue <- event{attempt: &a}:
 	default:
-		e.mu.Lock()
 		e.tasks--
-		e.mu.Unlock()
 		e.Count("dropped_attempt", 1)
 	}
 }
@@ -334,6 +394,9 @@ func (c *Capture) Finish(meta Metadata, status int, success bool) {
 		return
 	}
 	outcome := "relay_failed"
+	if meta.UpstreamBlocked {
+		outcome = "upstream_blocked"
+	}
 	if success {
 		outcome = "relay_completed"
 	}
@@ -366,12 +429,16 @@ func (e *Engine) consume() {
 	}
 }
 func (e *Engine) persist(item event) {
+	if e.memoryPaused.Load() {
+		e.Count("dropped_memory_pressure", 1)
+		return
+	}
 	defer func() {
 		if recover() != nil {
 			e.Count("dropped_snapshot", 1)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(e.processingContext(), 3*time.Second)
 	defer cancel()
 	if item.attempt != nil {
 		// Unselected requests retain aggregate counters only, including retries.
@@ -396,19 +463,53 @@ func (e *Engine) persist(item event) {
 	} else {
 		content, selection = screen(item.policy, content, item.meta.RequestID, item.config.ReviewBytes)
 	}
-	e.Count(selection, 1)
+	if item.meta.UpstreamBlocked {
+		// Upstream policy signals are evidence for review, not a verdict.
+		forced := *item.policy
+		forced.SamplePercent = 100
+		content, _ = screen(&forced, content, item.meta.RequestID, item.config.ReviewBytes)
+		selection = "upstream_blocked"
+	}
 	if selection == "skipped_not_sampled" {
-		return
+		if item.policy.UserReviewIntervalHours == 0 || item.meta.UserID <= 0 {
+			e.Count(selection, 1)
+			return
+		}
+		// Avoid encrypting and taking the scheduler lock for users already
+		// covered. Persist repeats this check under the lock before admission.
+		now := unixNow()
+		covered, coverageErr := userReviewCovered(e.Store.DB.WithContext(ctx), item.policy.ID, item.meta.UserID, now-int64(item.policy.UserReviewIntervalHours)*3600, now)
+		if coverageErr != nil {
+			e.Count("dropped_database", 1)
+			return
+		}
+		if covered {
+			e.Count("skipped_not_sampled", 1)
+			return
+		}
+		// Apply the same review-size bounds as ordinary selected requests.
+		// Eligibility and deduplication are checked atomically in Persist.
+		coveragePolicy := *item.policy
+		coveragePolicy.SamplePercent = 100
+		content, _ = screen(&coveragePolicy, content, item.meta.RequestID, item.config.ReviewBytes)
+		selection = "user_coverage"
 	}
 	t := &Task{RequestID: item.meta.RequestID, CreatedAt: item.meta.StartedAt, PolicyID: item.policy.ID, Version: item.policy.Version, UserID: item.meta.UserID, TokenID: item.meta.TokenID, Group: item.meta.Group, Model: item.meta.Model, ChannelID: item.meta.ChannelID, Selection: selection}
+	if ctx.Err() != nil {
+		e.Count("dropped_memory_pressure", 1)
+		return
+	}
 	if err = e.Store.Persist(ctx, t, content, item.policy.Policy, item.config); err != nil {
-		if errors.Is(err, ErrStorageCapacity) {
+		if errors.Is(err, ErrUserCoverageSatisfied) {
+			e.Count("skipped_not_sampled", 1)
+		} else if errors.Is(err, ErrStorageCapacity) {
 			e.Count("dropped_storage_capacity", 1)
 		} else {
 			e.Count("dropped_database", 1)
 		}
 		return
 	}
+	e.Count(selection, 1)
 	e.Count("enqueued", 1)
 	a := Attempt{RequestID: item.meta.RequestID, Number: item.meta.Attempt, ChannelID: item.meta.ChannelID, SelectedAt: unixNow(), Outcome: "selected"}
 	if err = e.Store.DB.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&a).Error; err != nil {
@@ -424,28 +525,57 @@ func (e *Engine) work(index int) {
 			return
 		case <-ticker.C:
 		}
-		if index >= e.Config().Workers || !e.Healthy() {
+		if index >= e.Config().Workers || !e.Healthy() || e.memoryPaused.Load() {
 			continue
 		}
 		e.mu.Lock()
 		stopping := e.stopping
+		// Small requests may still run on a small host. Limit the database read
+		// to the memory we can reserve instead of allocating the configured
+		// maximum body size before discovering that it does not fit.
+		capacity := max(0, e.memoryHeadroom.Load()/8-e.bytes-e.reviewBytes)
+		reservation := min(e.Config().MaxBodyBytes+(64<<10), capacity)
+		admitted := !stopping && !e.memoryPaused.Load() && reservation >= min(e.Config().MaxBodyBytes, 64<<10)
+		if admitted {
+			e.reviewBytes += reservation
+		}
 		e.mu.Unlock()
 		if stopping {
 			return
 		}
-		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
-		task, err := e.Store.Claim(ctx)
+		if !admitted {
+			e.memoryWaiting.Store(true)
+			continue
+		}
+		e.memoryWaiting.Store(false)
+		ctx, cancel := context.WithTimeout(e.processingContext(), 3*time.Second)
+		task, err := e.Store.Claim(ctx, reservation)
 		cancel()
 		if err != nil {
+			e.mu.Lock()
+			e.reviewBytes -= reservation
+			e.mu.Unlock()
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				e.Count("worker_database_error", 1)
 			}
 			continue
 		}
 		e.execute(*task)
+		e.mu.Lock()
+		e.reviewBytes -= reservation
+		e.mu.Unlock()
 	}
 }
 func (e *Engine) execute(t Task) {
+	processing := e.processingContext()
+	if processing.Err() != nil {
+		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+		defer cancel()
+		if err := e.Store.PauseClaim(ctx, t); err != nil {
+			e.Count("completion_error", 1)
+		}
+		return
+	}
 	defer func() {
 		if recover() != nil {
 			e.Count("model_failed", 1)
@@ -462,12 +592,12 @@ func (e *Engine) execute(t Task) {
 	}
 	call := CallResult{}
 	target := p.Primary
-	if t.Attempts > 1 && p.Fallback != nil {
+	if p.Fallback != nil && (t.Attempts > 1 || ReviewUnavailable(errors.New(t.Error))) {
 		target = *p.Fallback
 	}
 	var result *Result
 	if err == nil {
-		ctx, cancel := context.WithTimeout(e.ctx, time.Duration(p.TimeoutSeconds)*time.Second)
+		ctx, cancel := context.WithTimeout(processing, time.Duration(p.TimeoutSeconds)*time.Second)
 		// Re-read enabled state immediately before the model call. Policy
 		// changes do not rewrite the task's immutable rules and target.
 		var row PolicyRow
@@ -486,12 +616,26 @@ func (e *Engine) execute(t Task) {
 			}
 		}
 		if err == nil {
-			call, err = e.Call(ctx, target, SystemPrompt+"\n审核标准：\n"+p.Rules, encode(content))
+			var correction *EvidenceCorrection
+			requiresCorrection := strings.HasPrefix(t.Error, "invalid_result_") || t.Error == "missing_violation_evidence"
+			if t.Attempts > 1 && (requiresCorrection || ReviewUnavailable(errors.New(t.Error))) {
+				var history History
+				err = e.Store.DB.WithContext(ctx).Where("task_id = ? AND kind = ?", t.ID, "failure").Order("id DESC").First(&history).Error
+				if err == nil {
+					var detail ReviewHistory
+					err = e.Store.open(history.Payload, &detail)
+					correction = detail.Correction
+				}
+				if err != nil || (requiresCorrection && correction == nil) {
+					err = errors.New("review_correction_unavailable")
+					call.Terminal = true
+				}
+			}
+			if err == nil {
+				result, call, err = reviewAttempt(ctx, e.callReview, target, p.Rules, content, correction)
+			}
 		}
 		cancel()
-		if err == nil {
-			result, err = ValidateResult(call.Text, content)
-		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

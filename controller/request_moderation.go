@@ -5,6 +5,7 @@ import (
 	"errors"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	moderation "github.com/QuantumNous/new-api/pkg/requestmoderation"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -106,7 +108,158 @@ func ModerationOverview(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 	data, err := e.Overview(ctx)
-	moderationReply(c, data, err)
+	if err != nil || c.Query("hours") == "" {
+		moderationReply(c, data, err)
+		return
+	}
+	hours := moderationQueryInt(c, "hours", 24)
+	if hours != 24 && hours != 168 {
+		hours = 24
+	}
+	stats, err := e.Store.Dashboard(ctx, time.Now(), hours)
+	if err != nil {
+		moderationReply(c, nil, err)
+		return
+	}
+	coverage, coverageErr := moderationCoverage(ctx, e, stats.Start, stats.End)
+	moderationReply(c, struct {
+		moderation.Overview
+		Dashboard moderation.Dashboard      `json:"dashboard"`
+		Coverage  *moderationCoverageReport `json:"coverage"`
+	}{data, stats, coverage}, nil)
+	if coverageErr != nil {
+		common.SysLog(common.LogText("Moderation traffic coverage is unavailable"))
+	}
+}
+
+type moderationCoverageRow struct {
+	ID             int      `json:"id"`
+	Name           string   `json:"name"`
+	Status         int      `json:"status"`
+	Policy         string   `json:"policy"`
+	PolicyEnabled  bool     `json:"policy_enabled"`
+	SamplePercent  float64  `json:"sample_percent"`
+	KeywordCount   int      `json:"keyword_count"`
+	ReviewInterval int      `json:"review_interval"`
+	Requests       int64    `json:"requests"`
+	Matched        int64    `json:"matched"`
+	ExcludedModels []string `json:"excluded_models"`
+}
+
+type moderationCoverageReport struct {
+	Requests int64                    `json:"requests"`
+	Matched  int64                    `json:"matched"`
+	Rows     []*moderationCoverageRow `json:"rows"`
+}
+
+func moderationCoverage(ctx context.Context, e *moderation.Engine, start, end int64) (*moderationCoverageReport, error) {
+	policies, err := e.Store.Policies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	report := &moderationCoverageReport{Rows: []*moderationCoverageRow{}}
+	byChannel := make(map[int]*moderationCoverageRow)
+	modelFilters := make(map[int][]string)
+	add := func(id int) *moderationCoverageRow {
+		if row := byChannel[id]; row != nil {
+			return row
+		}
+		row := &moderationCoverageRow{ID: id, ExcludedModels: []string{}}
+		byChannel[id] = row
+		report.Rows = append(report.Rows, row)
+		return row
+	}
+	for _, policy := range policies {
+		for _, id := range policy.Channels {
+			row := add(id)
+			if row.PolicyEnabled {
+				continue
+			}
+			row.Policy, row.PolicyEnabled = policy.Name, policy.Enabled
+			row.SamplePercent, row.KeywordCount = policy.SamplePercent, len(policy.Keywords)
+			row.ReviewInterval = policy.UserReviewIntervalHours
+			modelFilters[id] = policy.Models
+		}
+	}
+	traffic, err := model.GetModerationUserTraffic(ctx, start, end)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int, 0, len(byChannel))
+	for _, row := range traffic {
+		add(row.ChannelID)
+	}
+	for id := range byChannel {
+		ids = append(ids, id)
+	}
+	var channels []struct {
+		ID     int
+		Name   string
+		Status int
+	}
+	if len(ids) != 0 {
+		err = model.DB.WithContext(ctx).Model(&model.Channel{}).
+			Select("id, name, status").Where("id IN ?", ids).Find(&channels).Error
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, channel := range channels {
+		row := byChannel[channel.ID]
+		row.Name, row.Status = channel.Name, channel.Status
+	}
+	for _, trafficRow := range traffic {
+		row := byChannel[trafficRow.ChannelID]
+		report.Requests += trafficRow.Requests
+		row.Requests += trafficRow.Requests
+		filter := modelFilters[row.ID]
+		if row.PolicyEnabled && len(filter) != 0 && !slices.Contains(filter, trafficRow.ModelName) {
+			row.ExcludedModels = append(row.ExcludedModels, trafficRow.ModelName)
+			continue
+		}
+		if e.Config().Enabled && row.PolicyEnabled && row.Status == common.ChannelStatusEnabled {
+			row.Matched += trafficRow.Requests
+			report.Matched += trafficRow.Requests
+		}
+	}
+	return report, nil
+}
+
+func ModerationWarningEmails(c *gin.Context) {
+	e, ctx, cancel := moderationEngine(c)
+	defer cancel()
+	if e == nil {
+		return
+	}
+	data, err := e.Store.WarningEmails(ctx, moderation.Filter{
+		Page: moderationQueryInt(c, "page", 1), Size: moderationQueryInt(c, "size", 20),
+		UserID: moderationQueryInt(c, "user_id", 0), Status: c.DefaultQuery("status", "succeeded"),
+		Start: int64(moderationQueryInt(c, "start", 0)), End: int64(moderationQueryInt(c, "end", 0)),
+	})
+	if err != nil {
+		moderationReply(c, nil, err)
+		return
+	}
+	// These are current account names, not a snapshot of the recipient's email.
+	userIDs := make([]int, 0, len(data.Items))
+	for _, action := range data.Items {
+		userIDs = append(userIDs, action.UserID)
+	}
+	usernames := map[int]string{}
+	if len(userIDs) > 0 {
+		var users []struct {
+			ID       int
+			Username string
+		}
+		if err := model.DB.WithContext(ctx).Model(&model.User{}).Select("id", "username").Where("id IN ?", userIDs).Find(&users).Error; err != nil {
+			moderationReply(c, nil, err)
+			return
+		}
+		for _, user := range users {
+			usernames[user.ID] = user.Username
+		}
+	}
+	moderationReply(c, gin.H{"items": data.Items, "total": data.Total, "page": data.Page, "size": data.Size, "usernames": usernames}, nil)
 }
 func ModerationSettings(c *gin.Context) {
 	e, ctx, cancel := moderationEngine(c)
@@ -115,7 +268,7 @@ func ModerationSettings(c *gin.Context) {
 		return
 	}
 	policies, err := e.Store.Policies(ctx)
-	moderationReply(c, gin.H{"config": e.Config(), "policies": policies, "default_policy": moderation.DefaultPolicy()}, err)
+	moderationReply(c, gin.H{"config": e.Config(), "default_config": moderation.DefaultConfig(), "policies": policies, "default_policy": moderation.DefaultPolicy()}, err)
 }
 func ModerationSaveSettings(c *gin.Context) {
 	e, ctx, cancel := moderationEngine(c)
@@ -147,6 +300,34 @@ func ModerationSavePolicy(c *gin.Context) {
 		c.AbortWithStatus(http.StatusForbidden)
 		return
 	}
+	// A policy capable of disabling accounts is a privileged, proof-bound
+	// account operation, even when editing another field of an existing policy.
+	protected := policy.DisableAccount
+	verificationMethod := ""
+	if policy.ID > 0 {
+		var row moderation.PolicyRow
+		if err := e.Store.DB.WithContext(ctx).First(&row, policy.ID).Error; err != nil {
+			moderationReply(c, nil, err)
+			return
+		}
+		var previous moderation.Policy
+		if err := common.UnmarshalJsonStr(row.Payload, &previous); err != nil {
+			moderationReply(c, nil, err)
+			return
+		}
+		protected = protected || previous.DisableAccount
+	}
+	if protected {
+		if c.GetInt("role") != common.RoleRootUser {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		authorization := requireAdminUserProof(c, service.VerificationScopeModerationPolicy, service.ModerationPolicyContext{Policy: policy})
+		if authorization == nil {
+			return
+		}
+		verificationMethod = authorization.Method
+	}
 	// Validate business channels against authoritative IDs, without exposing
 	// their credentials through policy or channel-picker responses.
 	var count int64
@@ -157,6 +338,11 @@ func ModerationSavePolicy(c *gin.Context) {
 	}
 	saved, err := e.Store.SavePolicy(ctx, policy, validateModerationTarget)
 	if err == nil {
+		recordManageAuditFor(c, c.GetInt("id"), "request_moderation.policy", map[string]any{
+			"policy_id": saved.ID, "version": saved.Version, "email_warning": saved.EmailWarning,
+			"disable_account": saved.DisableAccount, "actions_require_human": saved.ActionsRequireHuman,
+			"verification_method": verificationMethod,
+		})
 		err = e.Refresh(ctx)
 	}
 	moderationReply(c, saved, err)
@@ -192,7 +378,17 @@ func ModerationRecords(c *gin.Context) {
 	if e == nil {
 		return
 	}
-	data, err := e.Store.Tasks(ctx, moderation.Filter{Page: moderationQueryInt(c, "page", 1), Size: moderationQueryInt(c, "size", 20), UserID: moderationQueryInt(c, "user_id", 0), TokenID: moderationQueryInt(c, "token_id", 0), ChannelID: moderationQueryInt(c, "channel_id", 0), PolicyID: int64(moderationQueryInt(c, "policy_id", 0)), Status: c.Query("status"), Category: c.Query("category"), Start: int64(moderationQueryInt(c, "start", 0)), End: int64(moderationQueryInt(c, "end", 0)), ReviewOnly: c.DefaultQuery("review_only", "true") == "true"})
+	data, err := e.Store.Tasks(ctx, moderation.Filter{
+		Page: moderationQueryInt(c, "page", 1), Size: moderationQueryInt(c, "size", 20),
+		UserID: moderationQueryInt(c, "user_id", 0), TokenID: moderationQueryInt(c, "token_id", 0),
+		ChannelID: moderationQueryInt(c, "channel_id", 0), PolicyID: int64(moderationQueryInt(c, "policy_id", 0)),
+		Status: c.Query("status"), Category: c.Query("category"), Model: c.Query("model"),
+		RequestID: c.Query("request_id"), Selection: c.Query("selection"), Error: c.Query("error"),
+		Severity: c.Query("severity"), HumanVerdict: c.Query("human_verdict"), Test: c.Query("test"),
+		Start: int64(moderationQueryInt(c, "start", 0)), End: int64(moderationQueryInt(c, "end", 0)),
+		FinishedStart: int64(moderationQueryInt(c, "finished_start", 0)), FinishedEnd: int64(moderationQueryInt(c, "finished_end", 0)),
+		ReviewOnly: c.DefaultQuery("review_only", "true") == "true", View: c.Query("view"),
+	})
 	moderationReply(c, data, err)
 }
 func ModerationDetail(c *gin.Context) {
@@ -210,7 +406,7 @@ func ModerationRestrictions(c *gin.Context) {
 	if e == nil {
 		return
 	}
-	data, err := e.Store.Restrictions(ctx, moderationQueryInt(c, "page", 1), moderationQueryInt(c, "size", 20), c.Query("state"))
+	data, err := e.Store.RestrictionsFiltered(ctx, moderationQueryInt(c, "page", 1), moderationQueryInt(c, "size", 20), c.Query("state"), c.Query("subject"), moderationQueryInt(c, "subject_id", 0), moderationQueryInt(c, "channel_id", 0))
 	moderationReply(c, data, err)
 }
 func ModerationReview(c *gin.Context) {

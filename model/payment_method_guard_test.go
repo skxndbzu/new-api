@@ -209,6 +209,8 @@ func TestRechargeEpayCreditsQuotaExactlyOnce(t *testing.T) {
 	require.NotNil(t, reloaded)
 	assert.Equal(t, common.TopUpStatusSuccess, reloaded.Status)
 	assert.NotZero(t, reloaded.CompleteTime)
+	require.NotNil(t, reloaded.CreditedQuota)
+	assert.Equal(t, 2*500000, *reloaded.CreditedQuota)
 
 	alreadyDone, err = RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
 	require.NoError(t, err)

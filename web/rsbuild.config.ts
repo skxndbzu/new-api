@@ -19,7 +19,8 @@ export default defineConfig(({ envMode }) => {
   const devProxy = Object.fromEntries(
     (['/api', '/v1', '/mj', '/pg'] as const).map((key) => [
       key,
-      { target: serverUrl, changeOrigin: true },
+      // Keep the browser-facing host for the backend's same-origin checks.
+      { target: serverUrl, changeOrigin: false },
     ])
   ) as Record<string, { target: string; changeOrigin: boolean }>
 

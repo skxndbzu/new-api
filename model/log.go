@@ -386,19 +386,49 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
 	if common.DataExportEnabled {
+		inputTokens, cacheReadTokens, cacheCreationTokens := cacheUsageForLog(params.PromptTokens, other)
 		LogQuotaData(QuotaDataLogParams{
-			UserID:    userId,
-			Username:  username,
-			ModelName: params.ModelName,
-			Quota:     params.Quota,
-			CreatedAt: createdAt,
-			TokenUsed: params.PromptTokens + params.CompletionTokens,
-			UseGroup:  params.Group,
-			TokenID:   params.TokenId,
-			ChannelID: params.ChannelId,
-			NodeName:  common.NodeName,
+			UserID:              userId,
+			Username:            username,
+			ModelName:           params.ModelName,
+			Quota:               params.Quota,
+			CreatedAt:           createdAt,
+			TokenUsed:           params.PromptTokens + params.CompletionTokens,
+			UseGroup:            params.Group,
+			TokenID:             params.TokenId,
+			ChannelID:           params.ChannelId,
+			NodeName:            common.NodeName,
+			PromptTokens:        inputTokens,
+			CacheReadTokens:     int64(cacheReadTokens),
+			CacheCreationTokens: int64(cacheCreationTokens),
 		})
 	}
+}
+
+// cacheUsageForLog normalizes analytics without changing the stored billing
+// quantities: native Claude logs keep uncached input, OpenAI logs keep totals.
+func cacheUsageForLog(promptTokens int, other *LogOther) (inputTokens, readTokens, writeTokens int) {
+	inputTokens = max(0, promptTokens)
+	if other == nil {
+		return
+	}
+	readTokens, _ = other.public["cache_tokens"].(int)
+	writeTokens, _ = other.public["cache_write_tokens"].(int)
+	if writeTokens <= 0 {
+		write5m, _ := other.public["cache_creation_tokens_5m"].(int)
+		write1h, _ := other.public["cache_creation_tokens_1h"].(int)
+		writeTokens = max(0, write5m) + max(0, write1h)
+		if writeTokens == 0 {
+			writeTokens, _ = other.public["cache_creation_tokens"].(int)
+		}
+	}
+	readTokens, writeTokens = max(0, readTokens), max(0, writeTokens)
+	if total, ok := other.public["input_tokens_total"].(int); ok && total > 0 {
+		inputTokens = total
+	} else if other.public["usage_semantic"] == "anthropic" || other.public["claude"] == true {
+		inputTokens += readTokens + writeTokens
+	}
+	return
 }
 
 type RecordTaskBillingLogParams struct {

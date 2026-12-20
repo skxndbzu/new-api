@@ -22,7 +22,16 @@ const (
 )
 
 var batchUpdateStores []map[int]int
+var walletBatchMembers = make(map[int][]WalletBatchMember)
 var batchUpdateLocks []sync.Mutex
+var batchFlushLock sync.Mutex
+var pendingWalletBatches []userWalletBatch
+
+type userWalletBatch struct {
+	stamp                                  string
+	userID, quota, usedQuota, requestCount int
+	members                                []WalletBatchMember
+}
 
 func init() {
 	for range BatchUpdateTypeCount {
@@ -40,9 +49,12 @@ func InitBatchUpdater() {
 	})
 }
 
-func addNewRecord(type_ int, id int, value int) {
+func addNewRecord(type_ int, id int, value int, reference ...string) {
 	batchUpdateLocks[type_].Lock()
 	defer batchUpdateLocks[type_].Unlock()
+	if type_ == BatchUpdateTypeUserQuota && value != 0 {
+		walletBatchMembers[id] = append(walletBatchMembers[id], WalletBatchMember{UserID: id, Reference: walletSource("unlinked", reference), Delta: int64(value), RecordedAt: time.Now().Unix()})
+	}
 	old, ok := batchUpdateStores[type_][id]
 	if !ok {
 		batchUpdateStores[type_][id] = value
@@ -62,6 +74,8 @@ func addNewRecord(type_ int, id int, value int) {
 }
 
 func batchUpdate() {
+	batchFlushLock.Lock()
+	defer batchFlushLock.Unlock()
 	// check if there's any data to update
 	hasData := false
 	for i := range BatchUpdateTypeCount {
@@ -74,14 +88,19 @@ func batchUpdate() {
 		batchUpdateLocks[i].Unlock()
 	}
 
-	if !hasData {
+	if !hasData && len(pendingWalletBatches) == 0 {
 		return
 	}
 
 	common.SysLog(common.LogText("batch update started"))
+	var members map[int][]WalletBatchMember
 	stores := make([]map[int]int, BatchUpdateTypeCount)
 	for i := range BatchUpdateTypeCount {
 		batchUpdateLocks[i].Lock()
+		if i == BatchUpdateTypeUserQuota {
+			members = walletBatchMembers
+			walletBatchMembers = make(map[int][]WalletBatchMember)
+		}
 		stores[i] = batchUpdateStores[i]
 		batchUpdateStores[i] = make(map[int]int)
 		batchUpdateLocks[i].Unlock()
@@ -119,8 +138,26 @@ func batchUpdate() {
 		userIDs[key] = struct{}{}
 	}
 	for key := range userIDs {
-		updateUserQuotaUsedQuotaAndRequestCount(key, userQuotaStore[key], usedQuotaStore[key], requestCountStore[key])
+		pendingWalletBatches = append(pendingWalletBatches, userWalletBatch{
+			stamp: walletStamp("relay_batch"), userID: key, quota: userQuotaStore[key],
+			usedQuota: usedQuotaStore[key], requestCount: requestCountStore[key], members: members[key],
+		})
 	}
+	failed := pendingWalletBatches[:0]
+	blockedUsers := make(map[int]bool)
+	for _, batch := range pendingWalletBatches {
+		if !blockedUsers[batch.userID] {
+			if err := batch.apply(DB); err == nil {
+				continue
+			} else {
+				common.SysLog(common.LogText("failed to batch update user quota, used quota and request count: %s", err.Error()))
+			}
+			blockedUsers[batch.userID] = true
+		}
+		failed = append(failed, batch)
+	}
+	clear(pendingWalletBatches[len(failed):])
+	pendingWalletBatches = failed
 	common.SysLog(common.LogText("batch update finished"))
 }
 

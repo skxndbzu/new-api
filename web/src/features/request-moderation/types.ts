@@ -30,12 +30,16 @@ export interface Policy {
   models: string[]
   keywords: string[]
   sample_percent: number
+  user_review_interval_hours?: number
   rules: string
   primary: Target
   fallback?: Target | null
   timeout_seconds: number
   retries: number
   auto_restrict: boolean
+  email_warning?: boolean
+  disable_account?: boolean
+  actions_require_human?: boolean
   subject: string
   window_hours: number
   violation_count: number
@@ -71,7 +75,18 @@ export interface ModerationTask {
   is_test: boolean
 }
 export interface Content {
-  messages: { index: number; role: string; text: string }[]
+  messages: {
+    index: number
+    role: string
+    text: string
+    attachment?: {
+      kind: string
+      media_type: string
+      name: string
+      data?: string
+      url?: string
+    }
+  }[]
   coverage: {
     complete: boolean
     reasons: string[] | null
@@ -99,6 +114,13 @@ export interface History {
   }
 }
 export interface Detail {
+  actions?: {
+    id: number
+    kind: string
+    status: string
+    error: string
+    updated_at: number
+  }[]
   task: ModerationTask
   content: Content | null
   policy: Policy
@@ -139,12 +161,40 @@ export interface Page<T> {
 }
 export interface Settings {
   config: ModerationConfig
+  default_config?: ModerationConfig
   policies: Policy[]
   default_policy: Policy
 }
 export interface Overview {
+  dashboard?: {
+    start: number
+    end: number
+    bucket_seconds: number
+    last_request: number
+    last_completion: number
+    enqueued: number
+    completed: number
+    failed: number
+    uncertain: number
+    today_usage?: {
+      input_tokens: number
+      output_tokens: number
+      total_tokens: number
+    }
+    failures: { name: string; count: number }[]
+    verdicts: { name: string; count: number }[]
+    trend: { time: number; completed: number; failed: number }[]
+  }
+  coverage?: {
+    requests: number
+    matched: number
+    rows: CoverageRow[]
+  } | null
+  stored_bytes?: number
+  upstream_blocked?: number
   available: boolean
   healthy: boolean
+  memory_paused?: boolean
   config?: ModerationConfig
   queue_tasks: number
   queue_bytes: number
@@ -160,4 +210,18 @@ export interface Overview {
   }
   oldest_pending: number
   cost_usd: number | null
+}
+
+export interface CoverageRow {
+  id: number
+  name: string
+  status: number
+  policy: string
+  policy_enabled: boolean
+  sample_percent: number
+  keyword_count: number
+  review_interval: number
+  requests: number
+  matched: number
+  excluded_models: string[]
 }

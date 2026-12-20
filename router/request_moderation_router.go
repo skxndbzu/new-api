@@ -14,6 +14,7 @@ func registerRequestModerationRoutes(api *gin.RouterGroup) {
 	for _, route := range []permissionRoute{
 		{http.MethodGet, "/overview", authz.RequestModerationRead, controller.ModerationOverview},
 		{http.MethodGet, "/records", authz.RequestModerationRead, controller.ModerationRecords},
+		{http.MethodGet, "/warning_emails", authz.RequestModerationRead, controller.ModerationWarningEmails},
 		{http.MethodGet, "/records/:id", authz.RequestModerationBody, controller.ModerationDetail},
 		{http.MethodGet, "/restrictions", authz.RequestModerationRead, controller.ModerationRestrictions},
 		{http.MethodGet, "/settings", authz.RequestModerationWrite, controller.ModerationSettings},

@@ -49,13 +49,19 @@ import { taskUsageUnitLabel } from '@/features/pricing/lib/task-price-display'
 import type { BillingUsageSchema } from '@/features/pricing/types'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
+import {
+  formatNumber,
+  formatLogQuota,
+  formatTimestampToDate,
+} from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { LOG_TYPE_ALL_VALUE } from '../../constants'
 import type { UsageLog } from '../../data/schema'
 import {
+  computeCacheRates,
+  formatCacheRate,
   formatModelName,
   decodeBillingExprB64,
   getTieredBillingSummary,
@@ -727,7 +733,8 @@ export function useCommonLogsColumns(
 
           const promptTokens = log.prompt_tokens || 0
           const completionTokens = log.completion_tokens || 0
-          if (promptTokens === 0 && completionTokens === 0) {
+          const cacheRates = computeCacheRates(promptTokens, other)
+          if (cacheRates.inputTokens === 0 && completionTokens === 0) {
             return <span className='text-muted-foreground text-xs'>-</span>
           }
 
@@ -735,14 +742,20 @@ export function useCommonLogsColumns(
           const cacheWrite5m = other?.cache_creation_tokens_5m || 0
           const cacheWrite1h = other?.cache_creation_tokens_1h || 0
           const hasSplitCache = cacheWrite5m > 0 || cacheWrite1h > 0
-          const cacheWriteTokens = hasSplitCache
-            ? cacheWrite5m + cacheWrite1h
-            : other?.cache_creation_tokens || 0
+          const cacheWriteTokens =
+            other?.cache_write_tokens ||
+            (hasSplitCache
+              ? cacheWrite5m + cacheWrite1h
+              : other?.cache_creation_tokens || 0)
+          const cacheReadRate = formatCacheRate(cacheRates?.readRate ?? null)
+          const cacheCreationRate = formatCacheRate(
+            cacheRates?.creationRate ?? null
+          )
 
           return (
             <div className='flex flex-col gap-0.5'>
               <span className='font-mono text-xs font-medium tabular-nums'>
-                {promptTokens.toLocaleString()} /{' '}
+                {formatNumber(cacheRates.inputTokens)} /{' '}
                 {completionTokens.toLocaleString()}
               </span>
               {(cacheReadTokens > 0 || cacheWriteTokens > 0) && (
@@ -750,11 +763,13 @@ export function useCommonLogsColumns(
                   {cacheReadTokens > 0 && (
                     <span className='text-muted-foreground/60'>
                       {t('Cache')}↓ {cacheReadTokens.toLocaleString()}
+                      {cacheReadRate ? ` (${cacheReadRate})` : ''}
                     </span>
                   )}
                   {cacheWriteTokens > 0 && (
                     <span className='text-muted-foreground/60'>
                       ↑ {cacheWriteTokens.toLocaleString()}
+                      {cacheCreationRate ? ` (${cacheCreationRate})` : ''}
                     </span>
                   )}
                 </div>
@@ -892,7 +907,9 @@ export function useCommonLogsColumns(
     )
 
     return columns
-    // Log formatters read currency settings from the store.
+    // Log formatters read currency settings from the store; `currency` is a
+    // deliberate refresh trigger the rule cannot see. Cache rate display
+    // keeps the currency-dependent values current.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [t, isAdmin, isRoot, showBillingSource, currency])
 }

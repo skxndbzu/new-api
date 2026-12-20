@@ -17,34 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
+
+import type React from 'react'
 import { afterAll as after, describe, test } from 'vitest'
 
-import { Window } from 'happy-dom'
-import type React from 'react'
-
-const domWindow = new Window()
-const domGlobals = [
-  'window',
-  'document',
-  'navigator',
-  'HTMLElement',
-  'SVGElement',
-  'Node',
-  'Element',
-  'Event',
-  'CustomEvent',
-  'MutationObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'getComputedStyle',
-] as const
-
-for (const key of domGlobals) {
-  Object.defineProperty(globalThis, key, {
-    configurable: true,
-    value: domWindow[key],
-  })
-}
+const domWindow = window
 
 const copiedValues: string[] = []
 Object.defineProperty(domWindow.navigator, 'clipboard', {
@@ -143,9 +120,7 @@ async function unmountCard(rendered: RenderedCard) {
 }
 
 describe('affiliate rewards card', () => {
-  after(() => {
-    domWindow.close()
-  })
+  after(() => {})
 
   test('presents referral earnings as an activity with three prominent metrics', async () => {
     const rendered = await renderCard()

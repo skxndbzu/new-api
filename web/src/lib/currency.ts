@@ -368,6 +368,15 @@ export function getCurrencyDisplay() {
   return { config, meta }
 }
 
+// Reconciliation reports always show local quota in its USD denomination.
+export function formatReconciliationUSD(value: number, locale?: string) {
+  return new Intl.NumberFormat(locale, {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: 8,
+  }).format(value)
+}
+
 /**
  * Format a USD amount according to the admin-configured display settings.
  *

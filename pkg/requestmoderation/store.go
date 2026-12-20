@@ -25,6 +25,7 @@ type Store struct {
 }
 
 var ErrStorageCapacity = errors.New("moderation_storage_capacity")
+var ErrUserCoverageSatisfied = errors.New("moderation_user_coverage_satisfied")
 
 // Open uses an independent PostgreSQL pool. The caller must never pass the
 // main/log database handle; moderation migrations cannot touch either schema.
@@ -71,7 +72,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(728314981)").Error; err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&ConfigRow{}, &PolicyRow{}, &Binding{}, &Task{}, &History{}, &Attempt{}, &Restriction{}, &Counter{}, &Budget{}); err != nil {
+		if err := tx.AutoMigrate(&ConfigRow{}, &PolicyRow{}, &Binding{}, &Task{}, &History{}, &Attempt{}, &Restriction{}, &Counter{}, &Budget{}, &Action{}); err != nil {
 			return err
 		}
 		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ConfigRow{ID: 1, Payload: encode(DefaultConfig())}).Error
@@ -130,7 +131,7 @@ func (s *Store) Policies(ctx context.Context) ([]Policy, error) {
 		return nil, errors.New("moderation policy capacity exceeded")
 	}
 	for _, row := range rows {
-		var p Policy
+		p := Policy{ActionsRequireHuman: true}
 		if err := common.UnmarshalJsonStr(row.Payload, &p); err != nil {
 			return nil, err
 		}
@@ -214,6 +215,12 @@ func (s *Store) Persist(ctx context.Context, t *Task, c Content, p Policy, confi
 	t.Snapshot = encode(p)
 	t.Status = "pending"
 	t.Complete = c.Coverage.Complete
+	// Compressed files and remote images can expand far beyond their byte
+	// size. Reserve the reference context window for multimodal reviews.
+	// The existing reservation field survives retries without schema changes.
+	if slices.ContainsFunc(c.Messages, func(m Message) bool { return m.Attachment != nil }) {
+		t.TokenReservation = 1_050_000
+	}
 	if t.CreatedAt <= 0 {
 		t.CreatedAt = unixNow()
 	}
@@ -238,20 +245,51 @@ func (s *Store) Persist(ctx context.Context, t *Task, c Content, p Policy, confi
 		err := tx.Select("id").Where("request_id = ? AND policy_id = ? AND version = ?", t.RequestID, t.PolicyID, t.Version).Take(&existing).Error
 		if err == nil {
 			t.ID = existing.ID
+			if t.Selection == "upstream_blocked" {
+				return tx.Model(&existing).Updates(map[string]any{"selection": "upstream_blocked", "needs_review": true}).Error
+			}
 			return nil
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if row.StoredBytes+int64(len(body)) > current.MaxStoredBytes {
-			return ErrStorageCapacity
+		if t.Selection == "user_coverage" && !t.IsTest {
+			if t.UserID <= 0 || p.UserReviewIntervalHours <= 0 {
+				return ErrUserCoverageSatisfied
+			}
+			// The scheduler row is locked above: concurrent gateway instances
+			// cannot enqueue multiple coverage tasks for the same user/policy.
+			now := unixNow()
+			covered, err := userReviewCovered(tx, p.ID, t.UserID, now-int64(p.UserReviewIntervalHours)*3600, now)
+			if err != nil {
+				return err
+			}
+			if covered {
+				return ErrUserCoverageSatisfied
+			}
+		}
+		// Leave bounded space for review evidence instead of admitting bodies
+		// up to the last byte and then losing every completed review's result.
+		reserve := min(current.MaxStoredBytes/100, int64(16<<20))
+		if row.StoredBytes+int64(len(body)) > current.MaxStoredBytes-reserve {
+			if t.Selection != "upstream_blocked" {
+				return ErrStorageCapacity
+			}
+			// Keep the signal visible even when its body cannot be retained.
+			// No raw upstream error or unverified violation is persisted.
+			t.Body, body = nil, nil
+			t.Status, t.Error, t.Complete = "failed", "moderation_storage_capacity", false
 		}
 		var pending int64
 		if err := tx.Model(&Task{}).Where("status IN ?", []string{"pending", "running", "retry", "paused", "budget_paused"}).Count(&pending).Error; err != nil {
 			return err
 		}
 		if pending >= int64(current.MaxPendingTasks) {
-			return ErrStorageCapacity
+			if t.Selection != "upstream_blocked" {
+				return ErrStorageCapacity
+			}
+			t.Body, body = nil, nil
+			t.Status, t.Error, t.Complete = "failed", "moderation_storage_capacity", false
 		}
 		if err := tx.Create(t).Error; err != nil {
 			return err
@@ -260,9 +298,27 @@ func (s *Store) Persist(ctx context.Context, t *Task, c Content, p Policy, confi
 	})
 }
 
+// userReviewCovered counts only real, fully reviewed requests as coverage.
+// Live queued work suppresses duplicates even across interval boundaries.
+// A five-minute admission cooldown bounds repeat work after failed/partial
+// reviews without treating a failure as successful coverage. Existing record
+// retention can cause earlier re-review, never a permanent coverage exemption.
+func userReviewCovered(tx *gorm.DB, policyID int64, userID int, since, now int64) (bool, error) {
+	var task Task
+	err := tx.Select("id").Where("policy_id = ? AND user_id = ? AND is_test = ?", policyID, userID, false).
+		Where("(status = ? AND complete = ? AND created_at >= ?) OR (status IN ? AND expires_at > ? AND body_expires_at > ? AND LENGTH(body) > 0) OR created_at > ?",
+			"completed", true, since, []string{"pending", "running", "retry", "paused", "budget_paused"}, now, now, now-300).
+		Take(&task).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Claim serializes only scheduling, never the upstream call. Lease fencing is
 // checked by every completion and renewal. SKIP LOCKED is not required.
-func (s *Store) Claim(ctx context.Context) (*Task, error) {
+// Claim optionally bounds the encrypted body size before loading it into memory.
+func (s *Store) Claim(ctx context.Context, maxBodyBytes ...int64) (*Task, error) {
 	var task Task
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var row ConfigRow
@@ -286,6 +342,9 @@ func (s *Store) Claim(ctx context.Context) (*Task, error) {
 		if !config.Enabled {
 			q = q.Where("is_test = ?", true)
 		}
+		if len(maxBodyBytes) > 0 {
+			q = q.Where("LENGTH(body) <= ?", maxBodyBytes[0])
+		}
 		if err := q.Order("id").First(&task).Error; err != nil {
 			return err
 		}
@@ -307,7 +366,7 @@ func (s *Store) Claim(ctx context.Context) (*Task, error) {
 		}
 		// Reserve a conservative byte-based input bound plus the enforced output
 		// cap. Unknown/crashed calls retain their reservation for the UTC day.
-		reservation := int64(len(task.Body) + len(policy.Rules) + len(SystemPrompt) + 4096)
+		reservation := max(task.TokenReservation, int64(len(task.Body)+len(policy.Rules)+len(SystemPrompt)+MaxReviewOutputTokens+4096))
 		if budget.Calls >= config.DailyCalls || budget.Tokens+budget.ReservedTokens+reservation > config.DailyTokens {
 			task.Status = "budget_paused"
 			return tx.Model(&task).Updates(map[string]any{"status": task.Status, "available_at": time.Now().UTC().Truncate(24 * time.Hour).Add(24 * time.Hour).Unix()}).Error
@@ -373,7 +432,7 @@ func (s *Store) Complete(ctx context.Context, t Task, result *Result, call CallR
 			return err
 		}
 		if call.UsageKnown {
-			if err := tx.Model(&Budget{}).Where("day = ?", day).UpdateColumn("reserved_tokens", gorm.Expr("GREATEST(0, reserved_tokens - ?)", t.TokenReservation)).Error; err != nil {
+			if err := tx.Model(&Budget{}).Where("day = ?", day).UpdateColumn("reserved_tokens", gorm.Expr("CASE WHEN reserved_tokens > ? THEN reserved_tokens - ? ELSE 0 END", t.TokenReservation, t.TokenReservation)).Error; err != nil {
 				return err
 			}
 		}
@@ -387,9 +446,14 @@ func (s *Store) Complete(ctx context.Context, t Task, result *Result, call CallR
 		if callErr != nil {
 			updates["status"] = "failed"
 			updates["error"] = callErr.Error()
-			if t.Attempts <= p.Retries {
+			if t.Attempts <= p.Retries && !call.Terminal {
 				updates["status"] = "retry"
 				updates["available_at"] = unixNow() + int64(1<<min(t.Attempts, 6))*5
+			}
+			if ReviewUnavailable(callErr) && !call.Terminal {
+				updates["status"] = "retry"
+				updates["attempts"] = max(0, t.Attempts-1)
+				updates["available_at"] = unixNow() + 300
 			}
 			h.Kind = "failure"
 		} else {
@@ -398,14 +462,9 @@ func (s *Store) Complete(ctx context.Context, t Task, result *Result, call CallR
 			updates["verdict"] = result.Verdict
 			updates["severity"] = result.Severity
 			updates["categories"] = strings.Join(result.Categories, ",")
-			updates["needs_review"] = live.HumanVerdict == "" && (result.NeedsReview || result.Verdict != "safe" || !live.Complete)
+			updates["needs_review"] = live.HumanVerdict == "" && (live.Selection == "upstream_blocked" || result.NeedsReview || result.Verdict != "safe" || !live.Complete)
 			h.Verdict = result.Verdict
-			var err error
-			h.Payload, err = s.seal(result)
-			if err != nil {
-				return err
-			}
-			if result.Verdict == "violation" {
+			if result.Verdict == "violation" || result.Verdict == "suspicious" {
 				var config Config
 				if err := common.UnmarshalJsonStr(row.Payload, &config); err != nil {
 					return err
@@ -413,6 +472,13 @@ func (s *Store) Complete(ctx context.Context, t Task, result *Result, call CallR
 				updates["body_expires_at"] = unixNow() + int64(config.EvidenceHours)*3600
 			}
 		}
+		// Keep validation locations and bounded correction state encrypted in
+		// the existing payload. No schema changes or raw model output logs.
+		payload, sealErr := s.seal(ReviewHistory{Result: result, Attempt: t.Attempts, Diagnostics: call.Diagnostics, Correction: call.Correction})
+		if sealErr != nil {
+			return sealErr
+		}
+		h.Payload = payload
 		var config Config
 		if err := common.UnmarshalJsonStr(row.Payload, &config); err != nil {
 			return err
@@ -421,8 +487,15 @@ func (s *Store) Complete(ctx context.Context, t Task, result *Result, call CallR
 			h.Payload = nil
 			updates["complete"] = false
 			updates["needs_review"] = true
-			updates["error"] = "review_evidence_not_retained"
+			if callErr == nil {
+				updates["error"] = "review_evidence_not_retained"
+			}
 			live.Complete = false
+			if callErr != nil && call.Correction != nil {
+				// A correction cannot proceed without its retained source. Do not
+				// turn this into a full-context retry on the next claim.
+				updates["status"] = "failed"
+			}
 		}
 		if len(h.Payload) > 0 {
 			if err := tx.Model(&row).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", len(h.Payload))).Error; err != nil {
@@ -436,7 +509,13 @@ func (s *Store) Complete(ctx context.Context, t Task, result *Result, call CallR
 			return err
 		}
 		if result != nil && callErr == nil && result.Verdict == "violation" && live.Complete && (live.HumanVerdict == "" || live.HumanVerdict == "violation") && !live.IsTest && p.AutoRestrict && severity(result.Severity) >= severity(p.MinSeverity) {
-			return s.automate(tx, live, p)
+			if err := s.automate(tx, live, p); err != nil {
+				return err
+			}
+		}
+		if result != nil && callErr == nil && config.Enabled {
+			live.Status, live.Verdict, live.Severity = "completed", result.Verdict, result.Severity
+			return queueAccountActions(tx, live, p)
 		}
 		return nil
 	})
@@ -571,6 +650,14 @@ func (s *Store) HumanReview(ctx context.Context, id int64, actor int, verdict, n
 				}
 			}
 		}
+		if verdict == "violation" && config.Enabled {
+			var policy Policy
+			if err := common.UnmarshalJsonStr(task.Snapshot, &policy); err != nil {
+				return err
+			}
+			task.HumanVerdict = verdict
+			return queueAccountActions(tx, task, policy)
+		}
 		return nil
 	})
 }
@@ -701,10 +788,13 @@ func (s *Store) Cleanup(ctx context.Context, c Config) error {
 		}
 	}
 	ids = nil
-	if err := db.Model(&Task{}).Where("created_at < ? AND body IS NULL AND id NOT IN (?)", now-int64(c.RecordDays)*86400, db.Model(&Restriction{}).Select("source_task_id").Where("source_task_id > 0")).Where("NOT EXISTS (SELECT 1 FROM request_moderation_restrictions r WHERE request_moderation_tasks.id::text = ANY(string_to_array(r.evidence_ids, ',')))").Limit(200).Pluck("id", &ids).Error; err != nil {
+	if err := db.Model(&Task{}).Where("created_at < ? AND body IS NULL AND id NOT IN (?)", now-int64(c.RecordDays)*86400, db.Model(&Restriction{}).Select("source_task_id").Where("source_task_id > 0")).Where("id NOT IN (?)", db.Model(&Action{}).Select("task_id").Where("status IN ?", []string{"pending", "running"})).Where("NOT EXISTS (SELECT 1 FROM request_moderation_restrictions r WHERE request_moderation_tasks.id::text = ANY(string_to_array(r.evidence_ids, ',')))").Limit(200).Pluck("id", &ids).Error; err != nil {
 		return err
 	}
 	if len(ids) > 0 {
+		if err := db.Where("task_id IN ?", ids).Delete(&Action{}).Error; err != nil {
+			return err
+		}
 		if err := db.Where("task_id IN ?", ids).Delete(&History{}).Error; err != nil {
 			return err
 		}

@@ -1,7 +1,10 @@
 package model
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -9,10 +12,96 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
+
+func TestModerationDisableAccountDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "account.db"))
+			case "mysql":
+				dsn := os.Getenv("MODERATION_ACCOUNT_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("MODERATION_ACCOUNT_MYSQL_DSN requires an empty isolated database")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("MODERATION_ACCOUNT_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("MODERATION_ACCOUNT_POSTGRES_DSN requires an empty isolated database")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+			require.NoError(t, err)
+			require.False(t, db.Migrator().HasTable(&User{}), "use an empty isolated database")
+			require.False(t, db.Migrator().HasTable(&UserSession{}), "use an empty isolated database")
+			previousDB, previousType := DB, common.MainDatabaseType()
+			DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&UserSession{}, &User{}))
+				DB = previousDB
+				common.SetMainDatabaseType(previousType)
+				initCol()
+				connection, err := db.DB()
+				require.NoError(t, err)
+				require.NoError(t, connection.Close())
+			})
+			useUserCacheMiniRedis(t)
+			require.NoError(t, db.AutoMigrate(&User{}, &UserSession{}))
+			var version string
+			query := "SELECT version()"
+			if dialect == "sqlite" {
+				query = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(query).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			user := createUserBindTestUser(t)
+			require.NoError(t, populateUserCache(user))
+			session := UserSession{SID: "moderation-session", UserID: user.Id, Version: 1, UserAuthVersion: 1, Status: UserSessionStatusActive, RefreshHash: "test-hash", LoginMethod: "password", CreatedAt: time.Now().Unix(), LastActiveAt: time.Now().Unix(), ExpiresAt: time.Now().Add(time.Hour).Unix()}
+			require.NoError(t, db.Create(&session).Error)
+			outcome, err := DisableUserForModeration(context.Background(), user.Id)
+			require.NoError(t, err)
+			assert.Empty(t, outcome)
+			cached, err := GetUserCache(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, common.UserStatusDisabled, cached.Status)
+			assert.EqualValues(t, 2, cached.AuthVersion)
+			var stored User
+			require.NoError(t, db.First(&stored, user.Id).Error)
+			assert.Equal(t, user.Username, stored.Username)
+			assert.Equal(t, user.Password, stored.Password)
+			require.NoError(t, db.First(&session, "sid = ?", session.SID).Error)
+			assert.Equal(t, UserSessionStatusRevoked, session.Status)
+			outcome, err = DisableUserForModeration(context.Background(), user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, "account_already_disabled", outcome)
+			for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+				admin := User{Username: "protected-" + strconv.Itoa(role), Role: role, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "protected-" + strconv.Itoa(role)}
+				require.NoError(t, db.Create(&admin).Error)
+				outcome, err := DisableUserForModeration(context.Background(), admin.Id)
+				require.NoError(t, err)
+				assert.Equal(t, "protected_account", outcome)
+				require.NoError(t, db.First(&admin, admin.Id).Error)
+				assert.Equal(t, common.UserStatusEnabled, admin.Status)
+			}
+			outcome, err = DisableUserForModeration(context.Background(), 0)
+			require.NoError(t, err)
+			assert.Equal(t, "user_not_found", outcome)
+		})
+	}
+}
 
 func setupUserUpdateTestState(t *testing.T) {
 	t.Helper()

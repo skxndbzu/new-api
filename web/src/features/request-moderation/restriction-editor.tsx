@@ -6,6 +6,7 @@ import type { z } from 'zod'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -24,6 +25,10 @@ export function RestrictionEditor(props: {
   const { t } = useTranslation()
   const [pending, setPending] = useState<FormValues | null>(null)
   const r = props.restriction
+  let hours = r.id ? 0 : 24
+  if (r.expires_at) {
+    hours = Math.max(1, Math.ceil((r.expires_at * 1000 - Date.now()) / 3600000))
+  }
   const form = useForm<FormValues>({
     resolver: zodResolver(restrictionSchema),
     defaultValues: {
@@ -31,9 +36,7 @@ export function RestrictionEditor(props: {
       subject_id: r.subject_id ?? 0,
       channel_id: r.channel_id ?? 0,
       reason: r.reason ?? '',
-      hours: r.expires_at
-        ? Math.max(1, Math.ceil((r.expires_at * 1000 - Date.now()) / 3600000))
-        : 0,
+      hours,
     },
   })
   const save = useModerationMutation<Partial<Restriction>>('/restrictions')
@@ -43,18 +46,25 @@ export function RestrictionEditor(props: {
       onOpenChange={(open) => {
         if (!open) props.onClose()
       }}
-      title={t('Restrict future requests')}
+      title={r.id ? t('Edit restriction') : t('Add restriction')}
     >
-      <form className='space-y-4' onSubmit={form.handleSubmit(setPending)}>
-        <Label htmlFor='restriction-subject'>{t('Restriction subject')}</Label>
-        <NativeSelect
-          id='restriction-subject'
-          {...form.register('subject')}
-          disabled={Boolean(r.id)}
-        >
-          <NativeSelectOption value='user'>{t('User')}</NativeSelectOption>
-          <NativeSelectOption value='token'>{t('Token')}</NativeSelectOption>
-        </NativeSelect>
+      <form
+        className='grid grid-cols-1 gap-4 sm:grid-cols-2'
+        onSubmit={form.handleSubmit(setPending)}
+      >
+        <div className='space-y-2'>
+          <Label htmlFor='restriction-subject'>
+            {t('Restriction subject')}
+          </Label>
+          <NativeSelect
+            id='restriction-subject'
+            {...form.register('subject')}
+            disabled={Boolean(r.id)}
+          >
+            <NativeSelectOption value='user'>{t('User')}</NativeSelectOption>
+            <NativeSelectOption value='token'>{t('Token')}</NativeSelectOption>
+          </NativeSelect>
+        </div>
         {(
           [
             ['subject_id', t('User or token ID')],
@@ -73,18 +83,31 @@ export function RestrictionEditor(props: {
             />
           </div>
         ))}
-        <Label htmlFor='restriction-reason'>{t('Reason')}</Label>
-        <Textarea
-          id='restriction-reason'
-          {...form.register('reason')}
-          maxLength={500}
-        />
+        <div className='space-y-2 sm:col-span-2'>
+          <Label htmlFor='restriction-reason'>{t('Reason')}</Label>
+          <Textarea
+            id='restriction-reason'
+            {...form.register('reason')}
+            maxLength={500}
+          />
+        </div>
+        <Alert className='sm:col-span-2'>
+          <AlertDescription>
+            {t(
+              'This restriction applies only to the selected channel and future requests.'
+            )}
+          </AlertDescription>
+        </Alert>
         {Object.keys(form.formState.errors).length > 0 && (
-          <p role='alert' className='text-destructive'>
+          <p role='alert' className='text-destructive sm:col-span-2'>
             {t('Check the moderation limits and required fields.')}
           </p>
         )}
-        <Button type='submit' variant='destructive'>
+        <Button
+          type='submit'
+          variant='destructive'
+          className='justify-self-end sm:col-span-2'
+        >
           {t('Save restriction')}
         </Button>
       </form>
@@ -114,7 +137,22 @@ export function RestrictionEditor(props: {
             )
           }
         }}
-      />
+      >
+        {pending && (
+          <dl className='bg-muted/40 grid gap-2 rounded-lg p-3 text-sm'>
+            <div>
+              {pending.subject === 'user' ? t('User') : t('Token')} #
+              {pending.subject_id} · {t('Channel')} #{pending.channel_id}
+            </div>
+            <div>
+              {pending.hours
+                ? t('{{count}} hours', { count: pending.hours })
+                : t('Permanent')}
+            </div>
+            <div className='break-words'>{pending.reason}</div>
+          </dl>
+        )}
+      </ConfirmDialog>
     </Dialog>
   )
 }

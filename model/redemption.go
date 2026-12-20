@@ -217,7 +217,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if result.RowsAffected == 0 {
 			return errors.New("redemption code already used")
 		}
-		if err := creditTopUpQuota(tx, userId, redemption.Quota, nil); err != nil {
+		if err := creditTopUpQuota(tx, userId, redemption.Quota, fmt.Sprintf("redemption/%d", redemption.Id), nil); err != nil {
 			return err
 		}
 		if inviterRewardQuota == 0 {

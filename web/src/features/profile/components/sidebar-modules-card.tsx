@@ -95,11 +95,6 @@ export function SidebarModulesCard() {
           description: t('API usage records'),
         },
         {
-          key: 'audit',
-          title: t('Audit Logs'),
-          description: t('Login, security and access records'),
-        },
-        {
           key: 'midjourney',
           title: t('Drawing Logs'),
           description: t('Drawing task records'),

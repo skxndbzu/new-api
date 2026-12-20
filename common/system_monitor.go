@@ -140,6 +140,19 @@ func GetSystemStatus() SystemStatus {
 	return latestSystemStatus.Load().(SystemStatus)
 }
 
+// ReadMemoryUsage also works when the optional performance monitor is disabled.
+// Container working-set limits take precedence over host memory statistics.
+func ReadMemoryUsage() (used, total uint64, err error) {
+	if used, total, ok := newContainerUsage().memoryBytes(); ok {
+		return used, total, nil
+	}
+	info, err := mem.VirtualMemory()
+	if err != nil {
+		return 0, 0, err
+	}
+	return info.Total - min(info.Available, info.Total), info.Total, nil
+}
+
 // CheckSystemOverload 返回哨兵应据以熔断的过载项。监控关闭、采样缺失或已超过
 // systemStatusMaxAge 时返回 nil。过载标记来自连续采样，阈值按当前配置复核，
 // 运行时关闭或调高阈值后立即放行，不必等待下一次采样。

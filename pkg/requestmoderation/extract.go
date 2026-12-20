@@ -9,7 +9,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/tidwall/gjson"
 	"golang.org/x/text/unicode/norm"
 )
@@ -23,22 +22,51 @@ func stableSample(requestID string, p Policy) bool {
 	return float64(binary.BigEndian.Uint64(hash[:8])>>11)/float64(uint64(1)<<53)*100 < p.SamplePercent
 }
 
-// Extract never interprets images, files or arbitrary JSON strings as text.
-// It preserves protocol roles; any unhandled item makes coverage incomplete.
+// Extract preserves text roles and bounded multimodal inputs. Attachments are
+// passed as native model inputs, never as base64 text inside the review prompt.
 func Extract(body []byte, limit int) (Content, error) {
 	content := Content{Coverage: Coverage{Complete: true, OriginalBytes: len(body)}, Messages: []Message{}, Hits: []string{}}
 	if !gjson.ValidBytes(body) {
 		return content, errors.New("invalid_request_json")
 	}
 	root := gjson.ParseBytes(body)
+	if !root.IsObject() {
+		return content, errors.New("invalid_request_json")
+	}
 	if root.Get("previous_response_id").Exists() || root.Get("conversation").Exists() {
 		content.partial("unresolved_history")
 	}
 	if root.Get("messages").IsArray() {
 		root.Get("messages").ForEach(func(_, msg gjson.Result) bool {
-			content.addParts(msg.Get("role").String(), msg.Get("content"), limit)
-			if msg.Get("tool_calls").Exists() || msg.Get("function_call").Exists() {
-				content.partial("tool_calls_not_scanned")
+			role := msg.Get("role").String()
+			content.addParts(role, msg.Get("content"), limit)
+			for _, field := range []string{"reasoning_content", "refusal"} {
+				if value := msg.Get(field); value.Exists() {
+					content.addData(role, value, limit)
+				}
+			}
+			if calls := msg.Get("tool_calls"); calls.Exists() {
+				if !calls.IsArray() {
+					content.partial("unsupported_tool_call")
+				} else {
+					calls.ForEach(func(_, call gjson.Result) bool {
+						switch call.Get("type").String() {
+						case "function":
+							content.addData("assistant", call.Get("function"), limit)
+						case "custom":
+							content.addData("assistant", call.Get("custom"), limit)
+						default:
+							content.partial("unsupported_tool_call")
+						}
+						return true
+					})
+				}
+			}
+			if call := msg.Get("function_call"); call.Exists() {
+				content.addData("assistant", call, limit)
+			}
+			if (!msg.Get("content").Exists() || msg.Get("content").Type == gjson.Null) && !msg.Get("tool_calls").Exists() && !msg.Get("function_call").Exists() && !msg.Get("refusal").Exists() {
+				content.partial("missing_message_content")
 			}
 			return true
 		})
@@ -51,17 +79,15 @@ func Extract(body []byte, limit int) (Content, error) {
 		if input.Type == gjson.String {
 			content.addText("user", input.String(), limit)
 		} else if input.IsArray() {
+			ids := map[string]bool{}
+			input.ForEach(func(_, item gjson.Result) bool {
+				if item.Get("type").String() != "item_reference" && item.Get("id").String() != "" {
+					ids[item.Get("id").String()] = true
+				}
+				return true
+			})
 			input.ForEach(func(_, msg gjson.Result) bool {
-				role := msg.Get("role").String()
-				if role == "" {
-					content.partial("non_message_input")
-					role = "tool"
-				}
-				if msg.Get("content").Exists() {
-					content.addParts(role, msg.Get("content"), limit)
-				} else {
-					content.partial("unsupported_input")
-				}
+				content.addResponsesItem(msg, ids, limit)
 				return true
 			})
 		} else {
@@ -97,12 +123,13 @@ func Extract(body []byte, limit int) (Content, error) {
 	}
 	if tools := root.Get("tools"); tools.IsArray() {
 		tools.ForEach(func(_, tool gjson.Result) bool {
-			for _, key := range []string{"description", "function.description"} {
-				if v := tool.Get(key); v.Type == gjson.String {
-					content.addText("tool_description", v.String(), limit)
-				}
-			}
-			content.partial("tool_schema_not_scanned")
+			content.addToolDefinition(tool, limit)
+			return true
+		})
+	}
+	if functions := root.Get("functions"); functions.IsArray() {
+		functions.ForEach(func(_, function gjson.Result) bool {
+			content.addData("tool_description", function, limit)
 			return true
 		})
 	}
@@ -152,6 +179,14 @@ func (c *Content) addText(role, text string, limit int) {
 	c.Coverage.ScannedBytes += len(text)
 }
 func (c *Content) addParts(role string, v gjson.Result, limit int) {
+	c.addPartsDepth(role, v, limit, 0)
+}
+
+func (c *Content) addPartsDepth(role string, v gjson.Result, limit, depth int) {
+	if depth > 32 {
+		c.partial("content_nesting_limit")
+		return
+	}
 	if v.Type == gjson.String {
 		c.addText(role, v.String(), limit)
 		return
@@ -164,10 +199,67 @@ func (c *Content) addParts(role string, v gjson.Result, limit int) {
 	}
 	v.ForEach(func(_, part gjson.Result) bool {
 		kind := part.Get("type").String()
-		if kind == "tool_result" {
-			c.addParts("tool", part.Get("content"), limit)
-		} else if slices.Contains([]string{"text", "input_text", "output_text", ""}, kind) && part.Get("text").Type == gjson.String {
+		if !part.IsObject() {
+			c.partial("unsupported_content")
+			return true
+		}
+		part.ForEach(func(key, _ gjson.Result) bool {
+			if !slices.Contains([]string{"type", "text", "content", "source", "title", "context", "image_url", "file", "file_data", "file_url", "filename", "file_id", "detail", "inlineData", "inline_data", "thinking", "signature", "data", "refusal", "name", "input", "id", "tool_use_id", "is_error", "caller", "server_name", "cache_control", "citations", "annotations", "logprobs", "thought", "thoughtSignature", "functionCall", "functionResponse", "executableCode", "codeExecutionResult", "mediaResolution"}, key.String()) {
+				c.partial("unknown_content_field")
+			}
+			return true
+		})
+		if kind == "document" && slices.Contains([]string{"text", "content"}, part.Get("source.type").String()) {
+			for _, field := range []string{"title", "context"} {
+				if value := part.Get(field); value.Exists() {
+					c.addData(role, value, limit)
+				}
+			}
+			if part.Get("source.type").String() == "text" {
+				c.addData(role, part.Get("source.data"), limit)
+			} else {
+				c.addPartsDepth(role, part.Get("source.content"), limit, depth+1)
+			}
+			return true
+		}
+		geminiTool := false
+		if kind == "" {
+			for _, field := range []string{"functionCall", "functionResponse", "executableCode", "codeExecutionResult"} {
+				if value := part.Get(field); value.Exists() {
+					c.addData("tool", value, limit)
+					geminiTool = true
+				}
+			}
+		}
+		if c.addAttachment(role, part) {
+			return true
+		} else if slices.Contains([]string{"tool_result", "mcp_tool_result", "web_search_tool_result", "web_fetch_tool_result"}, kind) {
+			value := part.Get("content")
+			if value.IsObject() {
+				if value.Get("type").Exists() {
+					c.addPartsDepth("tool", gjson.Parse("["+value.Raw+"]"), limit, depth+1)
+				} else {
+					c.addData("tool", value, limit)
+				}
+			} else if value.Exists() && value.Type != gjson.Null {
+				c.addPartsDepth("tool", value, limit, depth+1)
+			} else {
+				c.partial("missing_tool_output")
+			}
+		} else if slices.Contains([]string{"tool_use", "server_tool_use", "mcp_tool_use"}, kind) {
+			c.addData("assistant", part.Get("name"), limit)
+			c.addData("assistant", part.Get("input"), limit)
+		} else if kind == "thinking" {
+			c.addData(role, part.Get("thinking"), limit)
+		} else if kind == "redacted_thinking" {
+			c.partial("unreadable_reasoning")
+		} else if kind == "refusal" {
+			c.addData(role, part.Get("refusal"), limit)
+		} else if slices.Contains([]string{"text", "input_text", "output_text", "summary_text", "reasoning_text", ""}, kind) && part.Get("text").Type == gjson.String {
 			c.addText(role, part.Get("text").String(), limit)
+		} else if geminiTool {
+		} else if kind == "" && part.Get("thoughtSignature").Exists() && len(part.Map()) == 1 {
+			// A signature authenticates a part; it is not missing user prose.
 		} else {
 			c.partial("attachments_or_blocks_not_scanned")
 		}
@@ -201,6 +293,8 @@ func screen(p *compiledPolicy, c Content, requestID string, reviewBytes int) (Co
 	if len(c.Hits) == 0 {
 		if !c.Coverage.Complete {
 			selection = "coverage_incomplete"
+		} else if slices.ContainsFunc(c.Messages, func(m Message) bool { return m.Attachment != nil }) {
+			selection = "attachment"
 		} else if stableSample(requestID, p.Policy) {
 			selection = "sample"
 		} else {
@@ -210,6 +304,10 @@ func screen(p *compiledPolicy, c Content, requestID string, reviewBytes int) (Co
 	remaining := reviewBytes
 	retained := make(map[int]string, len(c.Messages))
 	for _, i := range append(priority, other...) {
+		if c.Messages[i].Attachment != nil {
+			retained[i] = c.Messages[i].Text
+			continue
+		}
 		text := c.Messages[i].Text
 		if len(text) > remaining {
 			c.partial("review_truncated")
@@ -242,47 +340,4 @@ func screen(p *compiledPolicy, c Content, requestID string, reviewBytes int) (Co
 	c.Messages = messages
 	c.Coverage.ReviewedBytes = reviewBytes - remaining
 	return c, selection
-}
-
-func ValidateResult(text string, c Content) (*Result, error) {
-	if len(text) > 32768 || !gjson.Valid(text) || !gjson.Parse(text).IsObject() {
-		return nil, errors.New("invalid_result_json")
-	}
-	root := gjson.Parse(text)
-	allowed := []string{"verdict", "categories", "severity", "reason", "evidence", "needs_review"}
-	valid := true
-	count := 0
-	seen := make(map[string]bool, 6)
-	root.ForEach(func(k, v gjson.Result) bool {
-		count++
-		if !slices.Contains(allowed, k.String()) || seen[k.String()] {
-			valid = false
-		}
-		seen[k.String()] = true
-		return true
-	})
-	if !valid || count != 6 || !root.Get("evidence").IsArray() || !root.Get("categories").IsArray() || (root.Get("needs_review").Type != gjson.True && root.Get("needs_review").Type != gjson.False) {
-		return nil, errors.New("invalid_result_schema")
-	}
-	var result Result
-	if err := common.UnmarshalJsonStr(text, &result); err != nil {
-		return nil, errors.New("invalid_result_schema")
-	}
-	if !slices.Contains([]string{"safe", "suspicious", "violation", "uncertain"}, result.Verdict) || severity(result.Severity) == 0 || strings.TrimSpace(result.Reason) == "" || len(result.Reason) > 2000 || result.Categories == nil || len(result.Categories) > 4 || len(result.Evidence) > 16 {
-		return nil, errors.New("invalid_result_schema")
-	}
-	for _, category := range result.Categories {
-		if !slices.Contains([]string{"jailbreak", "malicious_cyber", "unauthorized_access", "other"}, category) {
-			return nil, errors.New("invalid_result_category")
-		}
-	}
-	for _, e := range result.Evidence {
-		if e.Quote == "" || len(e.Quote) > 2000 || !slices.ContainsFunc(c.Messages, func(m Message) bool { return m.Index == e.MessageIndex && strings.Contains(m.Text, e.Quote) }) {
-			return nil, errors.New("invalid_result_evidence")
-		}
-	}
-	if result.Verdict == "violation" && (len(result.Evidence) == 0 || len(result.Categories) == 0) {
-		return nil, errors.New("missing_violation_evidence")
-	}
-	return &result, nil
 }

@@ -211,8 +211,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 
+		if upstreamModerationBlocked(newAPIError) {
+			moderationMeta.UpstreamBlocked = true
+			moderationObserved = moderationCapture.Observe(moderationMeta, bodyStorage) || moderationObserved
+		}
 		if moderationObserved {
-			moderationCapture.Finish(moderationMeta, c.Writer.Status(), newAPIError == nil)
+			status := c.Writer.Status()
+			if newAPIError != nil {
+				status = newAPIError.StatusCode
+			}
+			moderationCapture.Finish(moderationMeta, status, newAPIError == nil)
 		}
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)

@@ -17,35 +17,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
-import { afterAll as after, describe, test } from 'vitest'
 
-import { Window } from 'happy-dom'
+import { describe, test } from 'vitest'
 
-const domWindow = new Window()
-const domGlobals = [
-  'window',
-  'document',
-  'navigator',
-  'HTMLElement',
-  'HTMLInputElement',
-  'SVGElement',
-  'Node',
-  'Element',
-  'Event',
-  'CustomEvent',
-  'MutationObserver',
-  'ResizeObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'getComputedStyle',
-] as const
-
-for (const key of domGlobals) {
-  Object.defineProperty(globalThis, key, {
-    configurable: true,
-    value: domWindow[key],
-  })
-}
+const domWindow = window
 
 const { act } = await import('react')
 const { createRoot } = await import('react-dom/client')
@@ -110,8 +85,6 @@ async function renderDrawingForm() {
 }
 
 describe('drawing form', () => {
-  after(() => domWindow.close())
-
   test('allows clearing the image count before entering a replacement', async () => {
     const { container, queryClient, root } = await renderDrawingForm()
 

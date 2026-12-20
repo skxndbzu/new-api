@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	moderation "github.com/QuantumNous/new-api/pkg/requestmoderation"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -49,8 +50,10 @@ func StartRequestModeration() {
 			store, err := moderation.Open(dsn, key)
 			if err == nil {
 				engine := moderation.NewEngine(store, callModerationChannel, validateModerationTarget)
+				engine.HandleAction = service.HandleModerationAction
 				if err = engine.Start(); err == nil {
 					moderation.SetActive(engine)
+					common.SysLog(common.LogText("Request moderation engine ready"))
 					<-ctx.Done()
 					shutdown, stop := context.WithTimeout(context.Background(), 8*time.Second)
 					engine.Stop(shutdown)
@@ -90,7 +93,7 @@ func moderationChannelAllowed(channelType int) bool {
 	return slices.Contains([]int{constant.ChannelTypeOpenAI, constant.ChannelTypeDeepSeek, constant.ChannelTypeZhipu_v4, constant.ChannelTypeNewAPI}, channelType)
 }
 func validateModerationTarget(ctx context.Context, target moderation.Target) error {
-	if target.ChannelID <= 0 || target.Model == "" || len(target.Model) > 256 || target.Protocol != "chat" {
+	if target.ChannelID <= 0 || target.Model == "" || len(target.Model) > 256 || !slices.Contains([]string{"chat", "responses"}, target.Protocol) {
 		return errors.New("invalid review channel, model or protocol")
 	}
 	var channel model.Channel
@@ -103,6 +106,9 @@ func validateModerationTarget(ctx context.Context, target moderation.Target) err
 	if !moderationChannelAllowed(channel.Type) {
 		return errors.New("review channel must support OpenAI-compatible chat completions")
 	}
+	if target.Protocol == "responses" && channel.Type != constant.ChannelTypeOpenAI && channel.Type != constant.ChannelTypeNewAPI {
+		return errors.New("review_responses_channel_unsupported")
+	}
 	if !slices.Contains(channel.GetModels(), target.Model) {
 		return errors.New("review model is not configured on the channel")
 	}
@@ -111,13 +117,19 @@ func validateModerationTarget(ctx context.Context, target moderation.Target) err
 func callModerationChannel(ctx context.Context, target moderation.Target, system, input string) (moderation.CallResult, error) {
 	result := moderation.CallResult{}
 	if err := validateModerationTarget(ctx, target); err != nil {
+		result.UsageKnown = true // No upstream request was sent.
 		return result, err
 	}
 	var channel model.Channel
 	if err := model.DB.WithContext(ctx).First(&channel, target.ChannelID).Error; err != nil {
+		result.UsageKnown = true
 		return result, errors.New("review_channel_unavailable")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", http.NoBody)
+	requestPath := "/v1/chat/completions"
+	if target.Protocol == "responses" {
+		requestPath = "/v1/responses"
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, requestPath, http.NoBody)
 	if err != nil {
 		return result, err
 	}
@@ -125,7 +137,8 @@ func callModerationChannel(ctx context.Context, target moderation.Target, system
 	c := &gin.Context{Request: request}
 	c.Set(common.RequestIdKey, common.NewRequestId())
 	if apiErr := middleware.SetupContextForSelectedChannel(c, &channel, target.Model); apiErr != nil {
+		result.UsageKnown = true
 		return result, errors.New("review_channel_credentials_unavailable")
 	}
-	return relay.CallModerationText(c, target.Model, system, input)
+	return relay.CallModeration(c, target.Model, system, input, target.Protocol)
 }
