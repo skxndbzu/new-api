@@ -17,9 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
-import { describe, test } from 'vitest'
 
 import type { TFunction } from 'i18next'
+import { describe, test } from 'vitest'
 
 import { createTokenPeakConfigSchema } from '../config-schema'
 
@@ -30,6 +30,7 @@ describe('Token Peak configuration', () => {
   test('accepts one backend reward rule for each configured position', () => {
     const result = schema.safeParse({
       enabled: true,
+      minimum_daily_spend_usd: 1.25,
       reward_count: 2,
       rewards: [
         { position: 1, reward_quota: 10_000 },
@@ -43,6 +44,7 @@ describe('Token Peak configuration', () => {
   test('rejects a reward list that does not match the configured count', () => {
     const result = schema.safeParse({
       enabled: true,
+      minimum_daily_spend_usd: 0,
       reward_count: 2,
       rewards: [{ position: 1, reward_quota: 10_000 }],
     })
@@ -55,6 +57,17 @@ describe('Token Peak configuration', () => {
       enabled: true,
       reward_count: 1,
       rewards: [{ position: 1, reward_quota: -1 }],
+    })
+
+    assert.equal(result.success, false)
+  })
+
+  test('rejects a negative minimum daily spend', () => {
+    const result = schema.safeParse({
+      enabled: true,
+      minimum_daily_spend_usd: -0.01,
+      reward_count: 1,
+      rewards: [{ position: 1, reward_quota: 10_000 }],
     })
 
     assert.equal(result.success, false)

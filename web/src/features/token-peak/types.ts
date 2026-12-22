@@ -26,6 +26,7 @@ export type TokenPeakConfig = {
   enabled: boolean
   reward_count: number
   rewards: TokenPeakReward[]
+  minimum_daily_spend_usd: number
   next_settlement_at?: number | string | null
 }
 
@@ -35,6 +36,7 @@ export type TokenPeakRankingEntry = {
   total_tokens: number
   tokens_to_overtake?: number | null
   reward_quota?: number | null
+  reward_eligible: boolean
 }
 
 export type TokenPeakUserPerformance = {
@@ -46,6 +48,9 @@ export type TokenPeakUserPerformance = {
   overtake_position?: number | null
   tokens_to_rank?: number | null
   target_position?: number | null
+  daily_spend_usd: number
+  minimum_daily_spend_usd: number
+  reward_eligible: boolean
 }
 
 export type TokenPeakToday = {
@@ -80,5 +85,5 @@ export type TokenPeakResponse<T> = {
 
 export type UpdateTokenPeakConfigRequest = Pick<
   TokenPeakConfig,
-  'enabled' | 'reward_count' | 'rewards'
+  'enabled' | 'reward_count' | 'rewards' | 'minimum_daily_spend_usd'
 >

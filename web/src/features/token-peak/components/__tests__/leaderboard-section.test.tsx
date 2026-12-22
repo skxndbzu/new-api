@@ -62,10 +62,30 @@ const reactTestGlobals = globalThis as typeof globalThis & {
 reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
 
 const rankings: TokenPeakRankingEntry[] = [
-  { position: 1, ranking_name: 'AuroraAPI', total_tokens: 9_842_310 },
-  { position: 2, ranking_name: 'QuantumFlow', total_tokens: 8_156_880 },
-  { position: 3, ranking_name: 'PixelPilot', total_tokens: 7_903_221 },
-  { position: 4, ranking_name: 'FourthPlace', total_tokens: 6_840_119 },
+  {
+    position: 1,
+    ranking_name: 'AuroraAPI',
+    total_tokens: 9_842_310,
+    reward_eligible: true,
+  },
+  {
+    position: 2,
+    ranking_name: 'QuantumFlow',
+    total_tokens: 8_156_880,
+    reward_eligible: true,
+  },
+  {
+    position: 3,
+    ranking_name: 'PixelPilot',
+    total_tokens: 7_903_221,
+    reward_eligible: true,
+  },
+  {
+    position: 4,
+    ranking_name: 'FourthPlace',
+    total_tokens: 6_840_119,
+    reward_eligible: true,
+  },
 ]
 
 async function renderElement(element: React.ReactNode) {
@@ -129,6 +149,9 @@ describe('token peak leaderboard', () => {
           total_tokens: 400,
           tokens_to_rank: 100,
           target_position: 10,
+          daily_spend_usd: 0,
+          minimum_daily_spend_usd: 0,
+          reward_eligible: true,
         }}
       />
     )
@@ -136,6 +159,28 @@ describe('token peak leaderboard', () => {
 
     assert.equal(progress?.getAttribute('aria-valuenow'), '80')
     assert.match(rendered.container.textContent ?? '', /100 Token/)
+
+    await act(async () => rendered.root.unmount())
+    rendered.container.remove()
+  })
+
+  test('shows the remaining daily spend needed for reward eligibility', async () => {
+    const rendered = await renderElement(
+      <MyPerformanceCard
+        performance={{
+          current_position: 2,
+          total_tokens: 400,
+          daily_spend_usd: 0.5,
+          minimum_daily_spend_usd: 1,
+          reward_eligible: false,
+        }}
+      />
+    )
+
+    assert.match(
+      rendered.container.textContent ?? '',
+      /Spend \$0\.5 more today to qualify for a reward\./
+    )
 
     await act(async () => rendered.root.unmount())
     rendered.container.remove()

@@ -23,6 +23,10 @@ export function createTokenPeakConfigSchema(t: TFunction) {
   return z
     .object({
       enabled: z.boolean(),
+      minimum_daily_spend_usd: z
+        .number()
+        .min(0, t('Minimum daily spend cannot be negative'))
+        .max(1_000_000, t('Minimum daily spend must be at most $1,000,000')),
       reward_count: z
         .number()
         .int()

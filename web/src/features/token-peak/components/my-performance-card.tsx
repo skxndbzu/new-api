@@ -31,6 +31,7 @@ import {
   ProgressLabel,
   ProgressValue,
 } from '@/components/ui/progress'
+import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { formatQuota } from '@/lib/format'
 
 import type { TokenPeakUserPerformance } from '../types'
@@ -128,6 +129,22 @@ export function MyPerformanceCard(props: MyPerformanceCardProps) {
         </div>
 
         <div className='border-t px-5 py-5 sm:px-6'>
+          {performance && performance.minimum_daily_spend_usd > 0 && (
+            <p className='text-muted-foreground mb-4 text-sm'>
+              {performance.reward_eligible
+                ? t('You meet the daily spend requirement for rewards.')
+                : t('Spend {{amount}} more today to qualify for a reward.', {
+                    amount: formatBillingCurrencyFromUSD(
+                      Math.max(
+                        0,
+                        performance.minimum_daily_spend_usd -
+                          performance.daily_spend_usd
+                      ),
+                      { digitsLarge: 2, digitsSmall: 2 }
+                    ),
+                  })}
+            </p>
+          )}
           <div className='mb-4 flex items-start gap-3'>
             <div className='bg-primary/10 text-primary flex size-9 shrink-0 items-center justify-center rounded-md'>
               <HugeiconsIcon icon={Target02Icon} className='size-5' />

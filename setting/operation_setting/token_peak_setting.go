@@ -15,10 +15,11 @@ type TokenPeakReward struct {
 }
 
 type TokenPeakSetting struct {
-	Enabled     bool              `json:"enabled"`
-	RewardCount int               `json:"reward_count"`
-	Rewards     []TokenPeakReward `json:"rewards"`
-	StartedAt   int64             `json:"started_at"`
+	Enabled              bool              `json:"enabled"`
+	RewardCount          int               `json:"reward_count"`
+	Rewards              []TokenPeakReward `json:"rewards"`
+	MinimumDailySpendUSD float64           `json:"minimum_daily_spend_usd"`
+	StartedAt            int64             `json:"started_at"`
 }
 
 var tokenPeakSetting = TokenPeakSetting{
@@ -42,6 +43,9 @@ func GetTokenPeakSetting() TokenPeakSetting {
 }
 
 func ValidateTokenPeakSetting(setting TokenPeakSetting) error {
+	if math.IsNaN(setting.MinimumDailySpendUSD) || math.IsInf(setting.MinimumDailySpendUSD, 0) || setting.MinimumDailySpendUSD < 0 || setting.MinimumDailySpendUSD > 1_000_000 {
+		return fmt.Errorf("minimum_daily_spend_usd must be between 0 and 1000000")
+	}
 	if setting.RewardCount < 1 || setting.RewardCount > MaxTokenPeakRewardCount {
 		return fmt.Errorf("reward_count must be between 1 and %d", MaxTokenPeakRewardCount)
 	}

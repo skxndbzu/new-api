@@ -17,8 +17,6 @@ import (
 // instances and each run is recorded as one task row. Call this before
 // service.StartSystemTaskRunner.
 func RegisterScheduledSystemTasks() {
-	service.RegisterSystemTaskHandler(reconciliationTask{})
-	service.RegisterSystemTaskHandler(reconciliationSnapshotTask{})
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})

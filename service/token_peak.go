@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -53,10 +54,11 @@ func GetTokenPeakConfig(now time.Time) dto.TokenPeakConfig {
 		})
 	}
 	return dto.TokenPeakConfig{
-		Enabled:          setting.Enabled,
-		RewardCount:      setting.RewardCount,
-		Rewards:          rewards,
-		NextSettlementAt: nextTokenPeakSettlement(now).Unix(),
+		Enabled:              setting.Enabled,
+		RewardCount:          setting.RewardCount,
+		Rewards:              rewards,
+		MinimumDailySpendUSD: setting.MinimumDailySpendUSD,
+		NextSettlementAt:     nextTokenPeakSettlement(now).Unix(),
 	}
 }
 
@@ -70,10 +72,11 @@ func UpdateTokenPeakConfig(request dto.UpdateTokenPeakConfigRequest, now time.Ti
 		})
 	}
 	next := operation_setting.TokenPeakSetting{
-		Enabled:     request.Enabled,
-		RewardCount: request.RewardCount,
-		Rewards:     rewards,
-		StartedAt:   current.StartedAt,
+		Enabled:              request.Enabled,
+		RewardCount:          request.RewardCount,
+		Rewards:              rewards,
+		MinimumDailySpendUSD: request.MinimumDailySpendUSD,
+		StartedAt:            current.StartedAt,
 	}
 	if request.Enabled && !current.Enabled {
 		next.StartedAt = now.Unix()
@@ -86,10 +89,11 @@ func UpdateTokenPeakConfig(request dto.UpdateTokenPeakConfigRequest, now time.Ti
 		return dto.TokenPeakConfig{}, err
 	}
 	err = model.UpdateOptionsBulk(map[string]string{
-		"token_peak_setting.enabled":      strconv.FormatBool(next.Enabled),
-		"token_peak_setting.reward_count": strconv.Itoa(next.RewardCount),
-		"token_peak_setting.rewards":      string(rewardJSON),
-		"token_peak_setting.started_at":   strconv.FormatInt(next.StartedAt, 10),
+		"token_peak_setting.enabled":                 strconv.FormatBool(next.Enabled),
+		"token_peak_setting.reward_count":            strconv.Itoa(next.RewardCount),
+		"token_peak_setting.rewards":                 string(rewardJSON),
+		"token_peak_setting.minimum_daily_spend_usd": strconv.FormatFloat(next.MinimumDailySpendUSD, 'f', -1, 64),
+		"token_peak_setting.started_at":              strconv.FormatInt(next.StartedAt, 10),
 	})
 	if err != nil {
 		return dto.TokenPeakConfig{}, err
@@ -121,14 +125,15 @@ func GetTokenPeakToday(userID int, now time.Time) (dto.TokenPeakToday, error) {
 			gap := tokenPeakTokensNeeded(rankings[index-1], ranking)
 			entry.TokensToOvertake = &gap
 		}
-		if rewardQuota, ok := rewardByPosition[position]; ok {
+		entry.RewardEligible = tokenPeakSpendEligible(ranking.TotalQuota, setting.MinimumDailySpendUSD)
+		if rewardQuota, ok := rewardByPosition[position]; ok && entry.RewardEligible {
 			reward := rewardQuota
 			entry.RewardQuota = &reward
 		}
 		entries = append(entries, entry)
 	}
 
-	performance, err := getTokenPeakUserPerformance(userID, start.Unix(), end.Unix(), rankings, rewardByPosition)
+	performance, err := getTokenPeakUserPerformance(userID, start.Unix(), end.Unix(), rankings, rewardByPosition, setting.MinimumDailySpendUSD)
 	if err != nil {
 		return dto.TokenPeakToday{}, err
 	}
@@ -146,6 +151,7 @@ func getTokenPeakUserPerformance(
 	endTime int64,
 	rankings []model.TokenRankingTotal,
 	rewardByPosition map[int]int,
+	minimumDailySpendUSD float64,
 ) (dto.TokenPeakUserPerformance, error) {
 	performance := dto.TokenPeakUserPerformance{}
 	userTotal, err := model.GetTokenRankingUserTotal(userID, startTime, endTime)
@@ -153,6 +159,9 @@ func getTokenPeakUserPerformance(
 		return performance, err
 	}
 	performance.TotalTokens = userTotal.TotalTokens
+	performance.DailySpendUSD = tokenPeakSpendUSD(userTotal.TotalQuota)
+	performance.MinimumDailySpendUSD = minimumDailySpendUSD
+	performance.RewardEligible = tokenPeakSpendEligible(userTotal.TotalQuota, minimumDailySpendUSD)
 
 	if userTotal.TotalTokens > 0 {
 		ahead, err := model.CountTokenRankingUsersAhead(userID, userTotal.TotalTokens, startTime, endTime)
@@ -163,7 +172,7 @@ func getTokenPeakUserPerformance(
 		if position64 <= tokenPeakTopLimit {
 			position := int(position64)
 			performance.CurrentPosition = &position
-			if rewardQuota, ok := rewardByPosition[position]; ok {
+			if rewardQuota, ok := rewardByPosition[position]; ok && performance.RewardEligible {
 				reward := rewardQuota
 				performance.EstimatedRewardQuota = &reward
 				rewardPosition := position
@@ -199,6 +208,50 @@ func getTokenPeakUserPerformance(
 	targetPosition := tokenPeakTopLimit
 	performance.TargetPosition = &targetPosition
 	return performance, nil
+}
+
+func tokenPeakSpendUSD(quota int64) float64 {
+	if quota <= 0 || common.QuotaPerUnit <= 0 || math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) {
+		return 0
+	}
+	return decimal.NewFromInt(quota).Div(decimal.NewFromFloat(common.QuotaPerUnit)).InexactFloat64()
+}
+
+func tokenPeakSpendEligible(quota int64, minimumUSD float64) bool {
+	if math.IsNaN(minimumUSD) || math.IsInf(minimumUSD, 0) {
+		return false
+	}
+	if minimumUSD <= 0 {
+		return true
+	}
+	if quota <= 0 || common.QuotaPerUnit <= 0 || math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) {
+		return false
+	}
+	return decimal.NewFromInt(quota).GreaterThanOrEqual(decimal.NewFromFloat(minimumUSD).Mul(decimal.NewFromFloat(common.QuotaPerUnit)))
+}
+
+func tokenPeakSettlementEntries(
+	rankings []model.TokenRankingTotal,
+	rewards []operation_setting.TokenPeakReward,
+	minimumDailySpendUSD float64,
+) []model.TokenRankingSettlementEntry {
+	entries := make([]model.TokenRankingSettlementEntry, 0, min(len(rankings), len(rewards)))
+	for index, ranking := range rankings {
+		if index >= len(rewards) {
+			break
+		}
+		if !tokenPeakSpendEligible(ranking.TotalQuota, minimumDailySpendUSD) {
+			continue
+		}
+		entries = append(entries, model.TokenRankingSettlementEntry{
+			Position:    index + 1,
+			UserID:      ranking.UserID,
+			RankingName: ranking.RankingName,
+			TotalTokens: ranking.TotalTokens,
+			RewardQuota: rewards[index].RewardQuota,
+		})
+	}
+	return entries
 }
 
 func tokenPeakTokensNeeded(target, contender model.TokenRankingTotal) int64 {
@@ -387,20 +440,7 @@ func runTokenPeakSettlementOnce(now time.Time) error {
 		day.ChampionName = rankings[0].RankingName
 		day.ChampionTokens = rankings[0].TotalTokens
 	}
-	entries := make([]model.TokenRankingSettlementEntry, 0, len(rankings))
-	for index, ranking := range rankings {
-		position := index + 1
-		if position > len(setting.Rewards) {
-			break
-		}
-		entries = append(entries, model.TokenRankingSettlementEntry{
-			Position:    position,
-			UserID:      ranking.UserID,
-			RankingName: ranking.RankingName,
-			TotalTokens: ranking.TotalTokens,
-			RewardQuota: setting.Rewards[position-1].RewardQuota,
-		})
-	}
+	entries := tokenPeakSettlementEntries(rankings, setting.Rewards, setting.MinimumDailySpendUSD)
 	created, awards, err := model.SettleTokenRankingDay(day, entries)
 	if err != nil {
 		return fmt.Errorf("settle %s: %w", day.RankingDate, err)

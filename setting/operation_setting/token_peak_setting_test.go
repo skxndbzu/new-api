@@ -66,6 +66,22 @@ func TestValidateTokenPeakSettingRejectsInvalidRewardShape(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "negative minimum daily spend",
+			setting: TokenPeakSetting{
+				RewardCount:          1,
+				MinimumDailySpendUSD: -0.01,
+				Rewards:              []TokenPeakReward{{Position: 1}},
+			},
+		},
+		{
+			name: "non-finite minimum daily spend",
+			setting: TokenPeakSetting{
+				RewardCount:          1,
+				MinimumDailySpendUSD: math.NaN(),
+				Rewards:              []TokenPeakReward{{Position: 1}},
+			},
+		},
 	}
 
 	for _, test := range tests {

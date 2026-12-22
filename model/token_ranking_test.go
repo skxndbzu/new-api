@@ -23,9 +23,9 @@ func setupTokenRankingTest(t *testing.T) {
 func TestGetTokenRankingTotalsUsesTokenSumAndUserIDTieBreak(t *testing.T) {
 	setupTokenRankingTest(t)
 	rows := []QuotaData{
-		{UserID: 2, Username: "bob", CreatedAt: 1100, TokenUsed: 100},
-		{UserID: 1, Username: "alice", CreatedAt: 1200, TokenUsed: 40},
-		{UserID: 1, Username: "alice", CreatedAt: 1300, TokenUsed: 60},
+		{UserID: 2, Username: "bob", CreatedAt: 1100, TokenUsed: 100, Quota: 400_000},
+		{UserID: 1, Username: "alice", CreatedAt: 1200, TokenUsed: 40, Quota: 200_000},
+		{UserID: 1, Username: "alice", CreatedAt: 1300, TokenUsed: 60, Quota: 300_000},
 		{UserID: 3, Username: "carol", CreatedAt: 1400, TokenUsed: 50},
 		{UserID: 3, Username: "carol", CreatedAt: 2100, TokenUsed: 500},
 	}
@@ -36,11 +36,13 @@ func TestGetTokenRankingTotalsUsesTokenSumAndUserIDTieBreak(t *testing.T) {
 	require.Len(t, rankings, 3)
 	assert.Equal(t, []int{1, 2, 3}, []int{rankings[0].UserID, rankings[1].UserID, rankings[2].UserID})
 	assert.Equal(t, int64(100), rankings[0].TotalTokens)
+	assert.Equal(t, int64(500_000), rankings[0].TotalQuota)
 	assert.Equal(t, "alice", rankings[0].RankingName)
 
 	bob, err := GetTokenRankingUserTotal(2, 1000, 2000)
 	require.NoError(t, err)
 	assert.Equal(t, int64(100), bob.TotalTokens)
+	assert.Equal(t, int64(400_000), bob.TotalQuota)
 	ahead, err := CountTokenRankingUsersAhead(2, bob.TotalTokens, 1000, 2000)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), ahead)

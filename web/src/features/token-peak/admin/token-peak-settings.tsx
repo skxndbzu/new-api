@@ -60,6 +60,7 @@ import {
 
 const DEFAULT_VALUES: TokenPeakConfigFormValues = {
   enabled: false,
+  minimum_daily_spend_usd: 0,
   reward_count: 3,
   rewards: [
     { position: 1, reward_quota: 0 },
@@ -85,6 +86,7 @@ export function TokenPeakSettings() {
     if (!config) return
     form.reset({
       enabled: config.enabled,
+      minimum_daily_spend_usd: config.minimum_daily_spend_usd,
       reward_count: config.reward_count,
       rewards: config.rewards,
     })
@@ -179,6 +181,49 @@ export function TokenPeakSettings() {
                         />
                       </CardAction>
                     </CardHeader>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>{t('Minimum daily spend')}</CardTitle>
+                      <CardDescription>
+                        {t(
+                          'Users must reach this USD spend in a day to receive their ranked reward. Set to 0 to disable the requirement.'
+                        )}
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <FormField
+                        control={form.control}
+                        name='minimum_daily_spend_usd'
+                        render={({ field }) => (
+                          <FormItem className='max-w-xs'>
+                            <FormLabel>
+                              {t('Minimum daily spend (USD)')}
+                            </FormLabel>
+                            <FormControl>
+                              <Input
+                                type='number'
+                                min={0}
+                                max={1_000_000}
+                                step={0.01}
+                                value={field.value}
+                                onBlur={field.onBlur}
+                                onChange={(event) =>
+                                  field.onChange(event.target.valueAsNumber)
+                                }
+                              />
+                            </FormControl>
+                            <FormDescription>
+                              {t(
+                                'The ranking stays unchanged. Only reward eligibility uses this threshold.'
+                              )}
+                            </FormDescription>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    </CardContent>
                   </Card>
 
                   <Card>

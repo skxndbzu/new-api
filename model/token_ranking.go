@@ -41,6 +41,7 @@ type TokenRankingTotal struct {
 	UserID      int    `json:"user_id"`
 	RankingName string `json:"ranking_name"`
 	TotalTokens int64  `json:"total_tokens"`
+	TotalQuota  int64  `json:"total_quota"`
 }
 
 type TokenRankingSettlementEntry struct {
@@ -66,7 +67,7 @@ type TokenRankingChampionCount struct {
 func GetTokenRankingTotals(startTime, endTime int64, limit int) ([]TokenRankingTotal, error) {
 	rows := make([]TokenRankingTotal, 0)
 	query := DB.Table("quota_data").
-		Select("user_id, MAX(username) AS ranking_name, SUM(token_used) AS total_tokens").
+		Select("user_id, MAX(username) AS ranking_name, SUM(token_used) AS total_tokens, SUM(quota) AS total_quota").
 		Where("created_at >= ? AND created_at < ? AND user_id > 0", startTime, endTime).
 		Group("user_id").
 		Having("SUM(token_used) > 0").
@@ -82,7 +83,7 @@ func GetTokenRankingTotals(startTime, endTime int64, limit int) ([]TokenRankingT
 func GetTokenRankingUserTotal(userID int, startTime, endTime int64) (TokenRankingTotal, error) {
 	var row TokenRankingTotal
 	err := DB.Table("quota_data").
-		Select("user_id, MAX(username) AS ranking_name, COALESCE(SUM(token_used), 0) AS total_tokens").
+		Select("user_id, MAX(username) AS ranking_name, COALESCE(SUM(token_used), 0) AS total_tokens, COALESCE(SUM(quota), 0) AS total_quota").
 		Where("user_id = ? AND created_at >= ? AND created_at < ?", userID, startTime, endTime).
 		Group("user_id").
 		Scan(&row).Error

@@ -60,8 +60,9 @@ func UpdateTokenPeakConfig(c *gin.Context) {
 		return
 	}
 	recordManageAudit(c, "token_peak.config_update", map[string]interface{}{
-		"enabled":      request.Enabled,
-		"reward_count": request.RewardCount,
+		"enabled":                 request.Enabled,
+		"reward_count":            request.RewardCount,
+		"minimum_daily_spend_usd": request.MinimumDailySpendUSD,
 	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

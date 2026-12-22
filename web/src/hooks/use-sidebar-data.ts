@@ -144,12 +144,6 @@ export function useSidebarData(): SidebarData {
             icon: Radio,
           },
           {
-            title: t('Daily reconciliation'),
-            url: '/reconciliation',
-            icon: ShieldCheck,
-            requiredRole: ROLE.SUPER_ADMIN,
-          },
-          {
             title: t('Request moderation'),
             url: '/request-moderation',
             icon: ShieldCheck,
